@@ -136,8 +136,20 @@ test('purgeDomainsFromVault completely removes selected domains from every state
     'drop.com': { phoneFormat: 'intl_61', credSlot: 1, updatedAt: 5000 },
   };
   const manualCheckDomains: Record<string, ManualCheckFlag> = {
-    'keep.com': { reason: 'Requires CAPTCHA', flaggedAt: 5000 },
-    'drop.com': { reason: 'Blocked by Cloudflare / WAF', flaggedAt: 5000 },
+    'keep.com': {
+      reason: 'Requires CAPTCHA',
+      flaggedAt: 5000,
+      flaggedCount: 1,
+      lastProbeAt: null,
+      nextProbeAt: 305_000,
+    },
+    'drop.com': {
+      reason: 'Blocked by Cloudflare / WAF',
+      flaggedAt: 5000,
+      flaggedCount: 1,
+      lastProbeAt: null,
+      nextProbeAt: 305_000,
+    },
   };
 
   const purged = purgeDomainsFromVault({

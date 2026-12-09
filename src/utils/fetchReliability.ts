@@ -85,32 +85,147 @@ export function parseRetryAfterMs(
   return Math.min(maxCapMs, deltaMs);
 }
 
+export const PROBE_SCHEDULE_MS = [
+  5 * 60 * 1000, // 5m
+  15 * 60 * 1000, // 15m
+  60 * 60 * 1000, // 1h
+  6 * 60 * 60 * 1000, // 6h
+  24 * 60 * 60 * 1000, // daily
+] as const;
+
+/**
+ * Computes the next scheduled re-probe timestamp using the ladder:
+ * 5m -> 15m -> 1h -> 6h -> daily (24h).
+ */
+export function computeNextProbeAt(flaggedCount: number, nowMs = Date.now()): number {
+  const idx = Math.max(0, Math.min(PROBE_SCHEDULE_MS.length - 1, Math.floor(flaggedCount) - 1));
+  return nowMs + PROBE_SCHEDULE_MS[idx];
+}
+
+/**
+ * Normalizes a persisted ManualCheckFlag (including legacy records missing
+ * flaggedCount / lastProbeAt / nextProbeAt) into the full schema.
+ */
+export function normalizeManualCheckFlag(
+  raw: Partial<ManualCheckFlag> | undefined,
+  nowMs = Date.now()
+): ManualCheckFlag {
+  const flaggedAt =
+    typeof raw?.flaggedAt === 'number' && Number.isFinite(raw.flaggedAt) && raw.flaggedAt > 0
+      ? raw.flaggedAt
+      : nowMs;
+  const flaggedCount =
+    typeof raw?.flaggedCount === 'number' && Number.isFinite(raw.flaggedCount) && raw.flaggedCount >= 1
+      ? Math.floor(raw.flaggedCount)
+      : 1;
+  const lastProbeAt =
+    typeof raw?.lastProbeAt === 'number' && Number.isFinite(raw.lastProbeAt)
+      ? raw.lastProbeAt
+      : null;
+  const baseTs = lastProbeAt ?? flaggedAt;
+  const nextProbeAt =
+    typeof raw?.nextProbeAt === 'number' && Number.isFinite(raw.nextProbeAt) && raw.nextProbeAt > 0
+      ? raw.nextProbeAt
+      : computeNextProbeAt(flaggedCount, baseTs);
+  return {
+    reason: typeof raw?.reason === 'string' && raw.reason.trim() ? raw.reason : 'Requires manual verification',
+    flaggedAt,
+    flaggedCount,
+    lastProbeAt,
+    nextProbeAt,
+  };
+}
+
+/**
+ * Normalizes an entire manualCheckDomains map from storage.
+ */
+export function normalizeManualCheckMap(
+  raw: Record<string, Partial<ManualCheckFlag>> | undefined,
+  nowMs = Date.now()
+): Record<string, ManualCheckFlag> {
+  const out: Record<string, ManualCheckFlag> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = normalizeDomain(k);
+    if (!key) continue;
+    out[key] = normalizeManualCheckFlag(v, nowMs);
+  }
+  return out;
+}
+
+/**
+ * Records a new or repeated challenge/bench event on a host, advancing
+ * flaggedCount and scheduling the next automatic re-probe.
+ */
+export function recordManualCheckFlag(
+  existing: Partial<ManualCheckFlag> | undefined,
+  reason: string,
+  nowMs = Date.now()
+): ManualCheckFlag {
+  const prev = existing ? normalizeManualCheckFlag(existing, nowMs) : null;
+  const flaggedCount = prev ? prev.flaggedCount + 1 : 1;
+  return {
+    reason: reason.trim() || prev?.reason || 'Requires manual verification',
+    flaggedAt: prev ? prev.flaggedAt : nowMs,
+    flaggedCount,
+    lastProbeAt: prev ? nowMs : null,
+    nextProbeAt: computeNextProbeAt(flaggedCount, nowMs),
+  };
+}
+
+export interface PartitionManualCheckOptions {
+  bypassSkip?: boolean;
+  dueOnly?: boolean;
+  nowMs?: number;
+}
+
 /**
  * Partitions requested batch domains into automated fetch targets vs. domains
  * flagged as requiring manual sign-in (CAPTCHA / Cloudflare / WAF).
+ *
+ * When `dueOnly: true`, flagged hosts whose `nextProbeAt <= nowMs` re-enter
+ * `toFetch` (and are also listed in `dueProbes`) for automatic re-probing.
  */
 export function partitionManualCheckDomains(
   domains: string[],
   manualCheckDomains: Record<string, ManualCheckFlag>,
-  bypassSkip = false
-): { toFetch: string[]; skippedManual: string[] } {
+  bypassOrOptions: boolean | PartitionManualCheckOptions = false
+): { toFetch: string[]; skippedManual: string[]; dueProbes: string[] } {
+  const opts: PartitionManualCheckOptions =
+    typeof bypassOrOptions === 'boolean'
+      ? { bypassSkip: bypassOrOptions, dueOnly: false }
+      : bypassOrOptions;
+
+  const bypassSkip = Boolean(opts.bypassSkip);
+  const dueOnly = Boolean(opts.dueOnly);
+  const nowMs = opts.nowMs ?? Date.now();
+
   if (bypassSkip) {
-    return { toFetch: [...domains], skippedManual: [] };
+    return { toFetch: [...domains], skippedManual: [], dueProbes: [] };
   }
 
   const toFetch: string[] = [];
   const skippedManual: string[] = [];
+  const dueProbes: string[] = [];
 
   for (const raw of domains) {
     const d = normalizeDomain(raw);
-    if (d && manualCheckDomains[d]) {
-      skippedManual.push(d);
-    } else if (d) {
+    if (!d) continue;
+    const flag = manualCheckDomains[d];
+    if (flag) {
+      const normalized = normalizeManualCheckFlag(flag, nowMs);
+      if (dueOnly && normalized.nextProbeAt <= nowMs) {
+        toFetch.push(d);
+        dueProbes.push(d);
+      } else {
+        skippedManual.push(d);
+      }
+    } else {
       toFetch.push(d);
     }
   }
 
-  return { toFetch, skippedManual };
+  return { toFetch, skippedManual, dueProbes };
 }
 
 /**

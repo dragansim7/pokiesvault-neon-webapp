@@ -441,8 +441,99 @@ export function parsePublicPromotions(promoArr: unknown[]): PublicBonus[] {
   return list;
 }
 
+const RE_CHALLENGE_INTERSTITIAL =
+  /cf-browser-verification|just a moment|attention required|challenge-platform|checking your browser|turnstile|hcaptcha|recaptcha|captcha|cloudflare|ddos-guard|verify you are human/i;
+
+const RE_SOFT_BLOCK_SIGNAL =
+  /bad-json|empty-response|empty-|empty body|0 bytes|truncated|unexpected end of json|unexpected token|invalid json|soft_block|soft block|html-response|<html|<!doctype|<body|access denied|temporarily unavailable|interstitial|malformed json/i;
+
+export interface RawResponseClassification {
+  kind: 'ok' | 'soft_block' | 'captcha' | 'rate_limited' | 'error';
+  reason: string;
+  completenessRatio: number;
+}
+
+/**
+ * Classifies a raw HTTP response (status + body text) into ok, soft_block,
+ * captcha (challenge interstitial), rate_limited, or error, along with a
+ * payload completeness score (0..1) against the expected casino JSON schema.
+ */
+export function classifyResponseBody(params: {
+  status: number;
+  body: string;
+  contentType?: string;
+}): RawResponseClassification {
+  const { status, body, contentType = '' } = params;
+  const trimmed = String(body ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  const lowerCt = contentType.toLowerCase();
+
+  if (status === 429) {
+    return { kind: 'rate_limited', reason: 'HTTP 429 rate limited', completenessRatio: 0 };
+  }
+
+  if (RE_CHALLENGE_INTERSTITIAL.test(trimmed)) {
+    return {
+      kind: status === 403 || status === 503 ? 'captcha' : 'soft_block',
+      reason:
+        status === 403 || status === 503
+          ? 'Cloudflare / WAF challenge interstitial'
+          : 'HTTP 200 challenge interstitial',
+      completenessRatio: 0,
+    };
+  }
+
+  if (status === 403) {
+    return { kind: 'captcha', reason: 'HTTP 403 WAF block', completenessRatio: 0 };
+  }
+
+  if (status >= 200 && status < 300) {
+    if (!trimmed) {
+      return { kind: 'soft_block', reason: 'HTTP 200 empty body', completenessRatio: 0 };
+    }
+    if (lowerCt.includes('text/html') || lower.startsWith('<!doctype') || lower.startsWith('<html')) {
+      return { kind: 'soft_block', reason: 'HTTP 200 HTML interstitial', completenessRatio: 0 };
+    }
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      return { kind: 'soft_block', reason: 'HTTP 200 non-JSON response', completenessRatio: 0 };
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { kind: 'soft_block', reason: 'Unexpected JSON root shape', completenessRatio: 0.25 };
+      }
+      const hasStatus = typeof parsed.status === 'string';
+      const hasData = parsed.data !== undefined && parsed.data !== null;
+      const dataObj =
+        hasData && typeof parsed.data === 'object' && !Array.isArray(parsed.data)
+          ? (parsed.data as Record<string, unknown>)
+          : null;
+      const hasKnownFields = Boolean(
+        dataObj &&
+          ('promotions' in dataObj ||
+            'cash' in dataObj ||
+            'wallet' in dataObj ||
+            'bonus' in dataObj ||
+            'token' in dataObj ||
+            'message' in dataObj)
+      );
+      const score = (hasStatus ? 0.4 : 0) + (hasData ? 0.3 : 0) + (hasKnownFields ? 0.3 : 0);
+      return { kind: 'ok', reason: 'Valid JSON payload', completenessRatio: Number(score.toFixed(2)) };
+    } catch {
+      return { kind: 'soft_block', reason: 'HTTP 200 truncated or invalid JSON', completenessRatio: 0 };
+    }
+  }
+
+  if (status >= 500) {
+    return { kind: 'error', reason: `HTTP ${status} upstream error`, completenessRatio: 0 };
+  }
+
+  return { kind: 'error', reason: `HTTP ${status}`, completenessRatio: 0 };
+}
+
 export function classifyFailure(domain: string, message: string): AccountResultErr {
-  const lower = (message || '').toLowerCase();
+  const raw = String(message ?? '');
+  const lower = raw.toLowerCase();
   if (
     lower.includes('invalid login') ||
     lower.includes('invalid password') ||
@@ -456,11 +547,16 @@ export function classifyFailure(domain: string, message: string): AccountResultE
   if (lower.includes('rate-limited') || lower.includes('too many requests') || lower.includes('429')) {
     return { ok: false, domain, code: 'rate_limited', message: 'Rate limited by site' };
   }
-  if (lower.includes('captcha') || lower.includes('cloudflare')) {
+  if (RE_CHALLENGE_INTERSTITIAL.test(raw)) {
     return { ok: false, domain, code: 'captcha', message: 'Site asked for a captcha' };
   }
-  if (lower.includes('bad-json') || lower.includes('empty-')) {
-    return { ok: false, domain, code: 'unreachable', message: 'Site did not return account data' };
+  if (RE_SOFT_BLOCK_SIGNAL.test(raw)) {
+    return {
+      ok: false,
+      domain,
+      code: 'soft_block',
+      message: 'Soft block (empty or invalid response)',
+    };
   }
   if (lower.includes('timeout') || lower.includes('abort') || lower.includes('timed out')) {
     return { ok: false, domain, code: 'timeout', message: 'Timed out' };
@@ -469,8 +565,25 @@ export function classifyFailure(domain: string, message: string): AccountResultE
     ok: false,
     domain,
     code: 'other',
-    message: message?.trim() ? message.trim() : 'Could not sign in',
+    message: raw.trim() ? raw.trim() : 'Could not sign in',
   };
+}
+
+/**
+ * Prevents a single soft failure from overwriting a previously LIVE status.
+ * Requires 2 consecutive soft failures before degrading a LIVE host.
+ */
+export function resolveNextSiteStatus(params: {
+  previousStatus?: string;
+  incomingStatus: string;
+  isSoftFailure: boolean;
+  consecutiveSoftFailures: number;
+}): string {
+  const { previousStatus, incomingStatus, isSoftFailure, consecutiveSoftFailures } = params;
+  if (previousStatus === 'LIVE' && isSoftFailure && consecutiveSoftFailures < 2) {
+    return 'LIVE';
+  }
+  return incomingStatus;
 }
 
 function classifyAccountBonusSlot(params: {

@@ -36,6 +36,11 @@ import {
   extractMerchantId,
   PUBLIC_BONUS_CACHE_MAX_ENTRIES,
 } from './src/utils/bonusReliability';
+import {
+  AdvisorRequestBody,
+  ServerSupervisorAdvisor,
+  ServerSupervisorPolicyStore,
+} from './src/server/supervisorAdvisor';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,6 +76,8 @@ class BonusLoadError extends Error {
 const merchantCache = new Map<string, ResolvedMerchant>();
 const cookieJar = new Map<string, Map<string, string>>();
 const hostLastRequestTs = new Map<string, number>();
+const serverSupervisorPolicy = new ServerSupervisorPolicyStore();
+const serverSupervisorAdvisor = new ServerSupervisorAdvisor();
 const statusesCache = new TtlCache<Record<string, SiteStatus>>({
   defaultTtlMs: STATUS_FEED_TTL_MS,
   maxEntries: 4,
@@ -153,14 +160,26 @@ function saveResponseCookies(host: string, res: Response): void {
   }
 }
 
-async function paceHost(host: string, minGapMs = DEFAULT_HOST_PACING_MS): Promise<void> {
+function resetHostCookieJar(host: string): void {
   const key = normalizeDomain(host);
+  if (key) {
+    cookieJar.delete(key);
+  }
+}
+
+async function paceHost(host: string, minGapMs?: number): Promise<void> {
+  const key = normalizeDomain(host);
+  const policyFloor = serverSupervisorPolicy.getHostPolicy(key).pacingFloorMs;
+  const effectiveGapMs =
+    typeof minGapMs === 'number'
+      ? Math.max(60, Math.min(minGapMs, policyFloor))
+      : Math.max(60, policyFloor || DEFAULT_HOST_PACING_MS);
   const now = Date.now();
   const last = hostLastRequestTs.get(key) ?? 0;
   const elapsed = now - last;
-  if (elapsed < minGapMs) {
+  if (elapsed < effectiveGapMs) {
     const jitter = 50 + Math.floor(Math.random() * 70);
-    await new Promise((r) => setTimeout(r, minGapMs - elapsed + jitter));
+    await new Promise((r) => setTimeout(r, effectiveGapMs - elapsed + jitter));
   }
   hostLastRequestTs.set(key, Date.now());
 }
@@ -451,12 +470,25 @@ async function postCasinoApi(
 ): Promise<Record<string, unknown>> {
   const safe = await assertSafePublicHost(host);
   if (!safe) throw new Error('blocked-host');
+
+  const endpointPath = params.module || '/api/v1/index.php';
+  if (
+    serverSupervisorPolicy.isEndpointQuarantined(host, endpointPath) ||
+    serverSupervisorPolicy.isEndpointQuarantined(host, '/api/v1/index.php')
+  ) {
+    throw new Error('endpoint-quarantined');
+  }
+
   await paceHost(host);
+
+  const hostPolicy = serverSupervisorPolicy.getHostPolicy(host);
+  const maxAttempts = Math.max(1, Math.min(3, hostPolicy.retryBudget));
+  const backoffCurve = Math.max(1, Math.min(4, hostPolicy.backoffCurve));
 
   const form = new URLSearchParams(params);
   let lastError: Error | null = null;
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const res = await fetchWithTimeout(
         `https://${host}/api/v1/index.php`,
@@ -470,9 +502,11 @@ async function postCasinoApi(
       );
       saveResponseCookies(host, res);
       if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
-        if (attempt < 2) {
-          const retryWaitMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? 1200 * attempt;
-          await new Promise((r) => setTimeout(r, retryWaitMs));
+        if (attempt < maxAttempts) {
+          const retryWaitMs =
+            parseRetryAfterMs(res.headers.get('retry-after')) ??
+            Math.round(600 * Math.pow(backoffCurve, attempt));
+          await new Promise((r) => setTimeout(r, Math.min(5000, retryWaitMs)));
           continue;
         }
         if (res.status === 429) throw new Error('rate-limited');
@@ -488,12 +522,13 @@ async function postCasinoApi(
       lastError = err instanceof Error ? err : new Error(String(err));
       if (
         lastError.message === 'rate-limited' ||
-        lastError.message === 'cloudflare-blocked'
+        lastError.message === 'cloudflare-blocked' ||
+        lastError.message === 'endpoint-quarantined'
       ) {
         throw lastError;
       }
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 450 * attempt));
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, Math.round(350 * Math.pow(backoffCurve, attempt - 1))));
       }
     }
   }
@@ -540,7 +575,38 @@ async function startServer(): Promise<void> {
     publicBonusCache.clear();
     statusesCache.clear();
     egressIpCache.clear();
+    serverSupervisorPolicy.resetToBaseline();
     res.json({ ok: true, merchantCacheCount: 0 });
+  });
+
+  app.post('/api/supervisor/policy', (req, res) => {
+    const commands = Array.isArray(req.body?.commands) ? req.body.commands : [];
+    const results = commands.map((cmd: Record<string, unknown>) =>
+      serverSupervisorPolicy.applyCommand(
+        {
+          host: String(cmd?.host ?? '*'),
+          action: String(cmd?.action ?? '') as never,
+          params: (cmd?.params as Record<string, unknown>) ?? {},
+          resetAll: Boolean(cmd?.resetAll),
+          baselinePolicy: cmd?.baselinePolicy as
+            | { pacingFloorMs?: number; backoffCurve?: number; retryBudget?: number }
+            | undefined,
+        },
+        resetHostCookieJar
+      )
+    );
+    res.json({
+      ok: true,
+      applied: results.filter((r: { applied: boolean }) => r.applied).length,
+      serverConcurrency: serverSupervisorPolicy.getServerConcurrency(),
+    });
+  });
+
+  app.post('/api/supervisor/advise', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as AdvisorRequestBody;
+    const outcome = await serverSupervisorAdvisor.advise(body, process.env.GEMINI_API_KEY);
+    return res.json(outcome);
   });
 
   app.get('/api/statuses', async (req, res) => {

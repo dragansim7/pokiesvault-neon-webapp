@@ -54,8 +54,20 @@ test('parseRetryAfterMs parses seconds and HTTP dates with safe caps', () => {
 
 test('partitionManualCheckDomains auto-skips flagged CAPTCHA/WAF sites unless bypassed', () => {
   const flags = {
-    'captcha-site.com': { reason: 'Site asked for a captcha', flaggedAt: 1000 },
-    'cf-site.com': { reason: 'Blocked by Cloudflare / WAF', flaggedAt: 2000 },
+    'captcha-site.com': {
+      reason: 'Site asked for a captcha',
+      flaggedAt: 1000,
+      flaggedCount: 1,
+      lastProbeAt: null,
+      nextProbeAt: 301_000,
+    },
+    'cf-site.com': {
+      reason: 'Blocked by Cloudflare / WAF',
+      flaggedAt: 2000,
+      flaggedCount: 1,
+      lastProbeAt: null,
+      nextProbeAt: 302_000,
+    },
   };
 
   const partitioned = partitionManualCheckDomains(

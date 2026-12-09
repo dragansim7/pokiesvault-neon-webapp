@@ -317,6 +317,9 @@ export interface DomainLoginHint {
 export interface ManualCheckFlag {
   reason: string;
   flaggedAt: number;
+  flaggedCount: number;
+  lastProbeAt: number | null;
+  nextProbeAt: number;
 }
 
 export type BonusLoadErrorCode =
@@ -335,3 +338,60 @@ export interface BonusLoadFailure {
 }
 
 export type FetchTransportMode = 'direct' | 'server';
+
+export type HostVerdictState =
+  | 'healthy'
+  | 'throttled'
+  | 'soft_blocked'
+  | 'challenged'
+  | 'degraded'
+  | 'benched';
+
+export type WindowVerdictState = 'nominal' | 'backing_off' | 'paused' | 'aborted';
+
+export type SupervisorMode = 'dry_run' | 'shadow' | 'active';
+
+export type SupervisorRunKind = 'fetch' | 'bonuses' | 'intel';
+
+export type AdvisorStatus = 'idle' | 'ready' | 'advising' | 'offline' | 'budget_exhausted';
+
+export type SupervisorActionType =
+  | 'set_worker_count'
+  | 'set_host_cooldown_multiplier'
+  | 'reorder_queue_defer_host'
+  | 'suspend_host'
+  | 'set_pacing_floor_ms'
+  | 'set_server_concurrency'
+  | 'set_backoff_curve'
+  | 'set_retry_budget'
+  | 'reset_host_cookie_jar'
+  | 'quarantine_endpoint'
+  | 'pause_window'
+  | 'abort_run';
+
+export interface SupervisorActionParams {
+  workerCount?: number;
+  cooldownMultiplier?: number;
+  pacingFloorMs?: number;
+  serverConcurrency?: number;
+  backoffCurve?: number;
+  retryBudget?: number;
+  ttlWindows?: number;
+  reprobeAfterMs?: number;
+  endpoint?: string;
+}
+
+export interface SupervisorProposedHostAction {
+  host: string;
+  action: SupervisorActionType;
+  params: SupervisorActionParams;
+  expectedEffect: string;
+  rationale: string;
+}
+
+export interface SupervisorDecision {
+  windowId: string;
+  verdict: WindowVerdictState;
+  hosts: SupervisorProposedHostAction[];
+}
+

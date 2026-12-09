@@ -23,6 +23,7 @@ import {
 } from '../types';
 import { formatMoney, isPublicDomain, normalizeDomain } from '../utils/vaultLogic';
 import { ResponsibleGamblingFooter, ResultCard } from '../components/SharedComponents';
+import { SupervisorPanel } from '../components/SupervisorPanel';
 
 interface FetcherScreenProps {
   store: VaultStore;
@@ -114,6 +115,11 @@ export function FetcherScreen({ store, onBackToList }: FetcherScreenProps) {
           onRefresh={store.refreshEgressIp}
           onClearCache={store.clearMerchantCache}
         />
+      </div>
+
+      {/* Fetch Supervisor Collapsible Panel */}
+      <div className="mt-4">
+        <SupervisorPanel store={store} contextLabel="Fetcher" />
       </div>
 
       {/* Credentials & Fetch Controls */}
@@ -370,7 +376,16 @@ export function FetcherScreen({ store, onBackToList }: FetcherScreenProps) {
               >
                 <div className="min-w-0">
                   <div className="truncate text-xs font-bold text-[var(--fg)]">{domain}</div>
-                  <div className="mt-0.5 text-[11px] text-[var(--muted)]">{flag.reason}</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--muted)]">
+                    {flag.reason}
+                    {flag.nextProbeAt
+                      ? ` · #${flag.flaggedCount || 1} · auto re-probe ${
+                          flag.nextProbeAt <= Date.now()
+                            ? 'due on next run'
+                            : `in ${Math.max(1, Math.ceil((flag.nextProbeAt - Date.now()) / 60000))}m`
+                        }`
+                      : ''}
+                  </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <a

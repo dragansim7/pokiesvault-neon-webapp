@@ -7,6 +7,8 @@ import {
   fetchCasinoAccountApi,
   fetchEgressIp,
   loadPublicPromotionsApi,
+  requestSupervisorAdvice,
+  syncServerSupervisorPolicy,
 } from '../api/vaultApi';
 import {
   clearDirectMerchantCache,
@@ -34,6 +36,7 @@ import {
   SiteGroup,
   SiteStatus,
   SortMode,
+  SupervisorMode,
   VaultState,
   ViewMode,
   WorkerBatchTelemetry,
@@ -45,6 +48,7 @@ import {
   isPublicDomain,
   normalizeDomain,
   parseBulkDomains,
+  resolveNextSiteStatus,
 } from '../utils/vaultLogic';
 import { mergeAccountResults } from '../utils/cacheUtils';
 import { IntelStatusFilter, purgeDomainsFromVault } from '../utils/domainState';
@@ -53,11 +57,12 @@ import {
   DEFAULT_WORKER_COOLDOWN_JITTER_MS,
   DEFAULT_WORKER_COOLDOWN_MIN_MS,
   getDomainLoginHint,
+  normalizeManualCheckMap,
   orderCredentialSlots,
   partitionManualCheckDomains,
+  recordManualCheckFlag,
 } from '../utils/fetchReliability';
 import {
-  BONUS_CIRCUIT_BREAKER_THRESHOLD,
   BONUS_WORKER_COOLDOWN_JITTER_MS,
   BONUS_WORKER_COOLDOWN_MIN_MS,
   BONUS_WORKER_COUNT,
@@ -65,6 +70,18 @@ import {
   isThrottleLikeBonusError,
   partitionBonusLoadDomains,
 } from '../utils/bonusReliability';
+import {
+  FetchSupervisor,
+  ReplayVerificationResult,
+  ServerPolicySyncCommand,
+  SupervisorLiveSnapshot,
+} from '../utils/fetchSupervisor';
+import {
+  loadSupervisorBufferFromStorage,
+  saveSupervisorBufferToStorage,
+  SUPERVISOR_CEILINGS,
+  SupervisorRunRecord,
+} from '../utils/supervisorPolicy';
 
 const STORAGE_KEY_VAULT = 'pokies_vault_state_v1';
 const STORAGE_KEY_INTEL = 'pokies_vault_intel_v1';
@@ -110,9 +127,9 @@ const DEFAULT_BONUS_FILTERS: BonusFinderFilters = {
   sort: BonusSort.LIST,
 };
 
-function makeInitialWorkers(): WorkerStatus[] {
-  return [1, 2].map((workerId) => ({
-    workerId,
+function makeInitialWorkers(slotCount = SUPERVISOR_CEILINGS.MAX_WORKERS): WorkerStatus[] {
+  return Array.from({ length: slotCount }, (_, idx) => ({
+    workerId: idx + 1,
     phase: WorkerPhase.IDLE,
     currentHost: '—',
     hostStartedAtMs: 0,
@@ -177,7 +194,80 @@ export function useVaultStore() {
     loadJsonStorage<Record<string, DomainLoginHint>>(STORAGE_KEY_LOGIN_HINTS, {})
   );
   const [manualCheckDomains, setManualCheckDomains] = useState<Record<string, ManualCheckFlag>>(
-    () => loadJsonStorage<Record<string, ManualCheckFlag>>(STORAGE_KEY_MANUAL_CHECK, {})
+    () =>
+      normalizeManualCheckMap(
+        loadJsonStorage<Record<string, Partial<ManualCheckFlag>>>(STORAGE_KEY_MANUAL_CHECK, {})
+      )
+  );
+
+  // Fetch Supervisor controller (localStorage ring buffer under pokies_vault_supervisor_v1)
+  const supervisorRef = useRef<FetchSupervisor | null>(null);
+  if (!supervisorRef.current) {
+    supervisorRef.current = new FetchSupervisor({
+      initialBuffer: loadSupervisorBufferFromStorage(),
+      onPersist: saveSupervisorBufferToStorage,
+    });
+  }
+  const [supervisorSnapshot, setSupervisorSnapshot] = useState<SupervisorLiveSnapshot>(() =>
+    supervisorRef.current!.getLiveSnapshot()
+  );
+  const [supervisorRuns, setSupervisorRuns] = useState<SupervisorRunRecord[]>(() =>
+    supervisorRef.current!.getBuffer().runs
+  );
+  const [supervisorReplay, setSupervisorReplay] = useState<ReplayVerificationResult | null>(null);
+  const advisorInFlightRef = useRef(false);
+
+  const syncSupervisorUi = useCallback(() => {
+    const sup = supervisorRef.current;
+    if (!sup) return;
+    setSupervisorSnapshot(sup.getLiveSnapshot());
+    setSupervisorRuns([...sup.getBuffer().runs]);
+  }, []);
+
+  const dispatchServerPolicyCommands = useCallback((commands: ServerPolicySyncCommand[]) => {
+    if (!commands.length) return;
+    if (transportModeRef.current !== 'server' && !commands.some((c) => c.resetAll)) return;
+    void syncServerSupervisorPolicy(
+      commands.map((c) => ({
+        host: c.host,
+        action: c.action,
+        params: c.params as Record<string, unknown>,
+        resetAll: c.resetAll,
+        baselinePolicy: c.baselinePolicy,
+      }))
+    );
+  }, []);
+
+  const maybePollAdvisor = useCallback(
+    (signal: AbortSignal) => {
+      const sup = supervisorRef.current;
+      if (!sup || advisorInFlightRef.current || signal.aborted) return;
+      const eligibility = sup.getAdvisorEligibility();
+      if (!eligibility.eligible) return;
+
+      advisorInFlightRef.current = true;
+      sup.markAdvisorCallStarted();
+      syncSupervisorUi();
+
+      const payload = sup.buildAdvisorRequestPayload();
+      void requestSupervisorAdvice(payload, signal)
+        .then((res) => {
+          if (signal.aborted) return;
+          if (res.ok && res.decision) {
+            const outcome = sup.applyAdvisorDecision(res.decision, res.costUsd);
+            dispatchServerPolicyCommands(outcome.serverSyncCommands);
+          } else {
+            sup.recordAdvisorFailure(
+              res.status === 'budget_exhausted' ? 'budget_exhausted' : 'offline'
+            );
+          }
+          syncSupervisorUi();
+        })
+        .finally(() => {
+          advisorInFlightRef.current = false;
+        });
+    },
+    [dispatchServerPolicyCommands, syncSupervisorUi]
   );
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -533,6 +623,70 @@ export function useVaultStore() {
     setManualCheckDomains({});
   }, []);
 
+  const setSupervisorMode = useCallback(
+    (mode: SupervisorMode) => {
+      supervisorRef.current?.setMode(mode);
+      syncSupervisorUi();
+    },
+    [syncSupervisorUi]
+  );
+
+  const toggleSupervisorKillSwitch = useCallback(() => {
+    const sup = supervisorRef.current;
+    if (!sup) return;
+    const commands = sup.toggleKillSwitch();
+    dispatchServerPolicyCommands(commands);
+    syncSupervisorUi();
+  }, [dispatchServerPolicyCommands, syncSupervisorUi]);
+
+  const rollbackSupervisorPolicy = useCallback(() => {
+    const sup = supervisorRef.current;
+    if (!sup) return;
+    if (sup.rollbackPolicy()) {
+      const p = sup.getPolicy();
+      dispatchServerPolicyCommands([
+        {
+          host: '*',
+          action: 'set_pacing_floor_ms',
+          params: { pacingFloorMs: p.pacingFloorMs },
+          resetAll: true,
+          baselinePolicy: {
+            pacingFloorMs: p.pacingFloorMs,
+            backoffCurve: p.backoffCurve,
+            retryBudget: p.retryBudget,
+          },
+        },
+      ]);
+      syncSupervisorUi();
+    }
+  }, [dispatchServerPolicyCommands, syncSupervisorUi]);
+
+  const applySupervisorBaseline = useCallback(
+    (baseline: {
+      workerCount: number;
+      pacingFloorMs: number;
+      backoffCurve: number;
+      retryBudget: number;
+    }) => {
+      supervisorRef.current?.applyRecommendedBaseline(baseline);
+      syncSupervisorUi();
+    },
+    [syncSupervisorUi]
+  );
+
+  const replaySupervisorRun = useCallback((runId: string) => {
+    const sup = supervisorRef.current;
+    if (!sup) return;
+    const run = sup.getBuffer().runs.find((r) => r.runId === runId);
+    if (!run) return;
+    const result = FetchSupervisor.replayRunFromBuffer(run);
+    setSupervisorReplay(result);
+  }, []);
+
+  const clearSupervisorReplay = useCallback(() => {
+    setSupervisorReplay(null);
+  }, []);
+
   const clearAll = useCallback(() => {
     fetchAbortRef.current?.abort();
     intelAbortRef.current?.abort();
@@ -600,15 +754,15 @@ export function useVaultStore() {
       }
 
       const bypassManualSkip = Boolean(options?.bypassManualSkip || uniqueDomains.length === 1);
-      const { toFetch, skippedManual } = partitionManualCheckDomains(
+      const { toFetch, skippedManual, dueProbes } = partitionManualCheckDomains(
         uniqueDomains,
         manualCheckDomainsRef.current,
-        bypassManualSkip
+        { bypassSkip: bypassManualSkip, dueOnly: true }
       );
 
       if (toFetch.length === 0) {
         setFetchStatusMessage(
-          `All ${skippedManual.length} site${skippedManual.length === 1 ? '' : 's'} flagged for manual check (CAPTCHA / WAF). Open them below or re-enable to retry.`
+          `All ${skippedManual.length} site${skippedManual.length === 1 ? '' : 's'} flagged for manual check (CAPTCHA / WAF). Open them below or wait for scheduled re-probe.`
         );
         return;
       }
@@ -617,12 +771,23 @@ export function useVaultStore() {
       const controller = new AbortController();
       fetchAbortRef.current = controller;
 
+      const sup = supervisorRef.current!;
+      sup.startRun({
+        runKind: 'fetch',
+        transport: transportModeRef.current,
+        totalHosts: toFetch.length,
+        initialWorkerCount: 2,
+        manualCheckDomains: manualCheckDomainsRef.current,
+      });
+      syncSupervisorUi();
+
       const batchStartMs = Date.now();
-      const workerStates: WorkerStatus[] = makeInitialWorkers();
+      const workerStates: WorkerStatus[] = makeInitialWorkers(SUPERVISOR_CEILINGS.MAX_WORKERS);
       const collected: AccountResult[] = [];
       activeBatchRowsRef.current = collected;
       const hostPings: number[] = [];
       const queue = [...toFetch];
+      const deferredOnce = new Set<string>();
       const previousRows = vaultState.lastFetch?.rows ?? currentFetchRowsRef.current;
 
       const buildSnapshot = (nowMs: number): WorkerBatchTelemetry => {
@@ -652,10 +817,14 @@ export function useVaultStore() {
         };
       };
 
-      const skippedBanner =
-        skippedManual.length > 0
-          ? ` (${skippedManual.length} manual-check site${skippedManual.length === 1 ? '' : 's'} auto-skipped)`
-          : '';
+      const skippedParts: string[] = [];
+      if (skippedManual.length > 0) {
+        skippedParts.push(`${skippedManual.length} manual-check auto-skipped`);
+      }
+      if (dueProbes.length > 0) {
+        skippedParts.push(`${dueProbes.length} due re-probe${dueProbes.length === 1 ? '' : 's'}`);
+      }
+      const skippedBanner = skippedParts.length > 0 ? ` (${skippedParts.join(' · ')})` : '';
 
       setIsFetching(true);
       setFetchProgressDone(0);
@@ -691,10 +860,28 @@ export function useVaultStore() {
         });
 
       const runWorker = async (workerIdx: number) => {
-        await waitWithAbort(workerIdx * 250);
+        await waitWithAbort(workerIdx * 200);
         while (!controller.signal.aborted) {
+          const targetWorkers = sup.getTargetWorkerCount(2);
+          if (targetWorkers <= 0) break;
+          if (workerIdx >= targetWorkers) {
+            if (queue.length === 0) break;
+            workerStates[workerIdx] = {
+              ...workerStates[workerIdx],
+              phase: WorkerPhase.IDLE,
+              currentHost: 'Gated (standby)',
+              hostStartedAtMs: 0,
+            };
+            await waitWithAbort(150);
+            continue;
+          }
+
           const domain = queue.shift();
           if (!domain) break;
+
+          if (sup.isHostSuspended(domain)) {
+            continue;
+          }
 
           const hostStartMs = Date.now();
           workerStates[workerIdx] = {
@@ -772,10 +959,10 @@ export function useVaultStore() {
                 if (res.code === 'captcha') {
                   setManualCheckDomains((prev) => ({
                     ...prev,
-                    [domain]: {
-                      reason: res.message || 'Requires manual verification',
-                      flaggedAt: Date.now(),
-                    },
+                    [domain]: recordManualCheckFlag(
+                      prev[domain],
+                      res.message || 'Requires manual verification'
+                    ),
                   }));
                 }
                 if (res.code !== 'invalid_login') break;
@@ -810,19 +997,90 @@ export function useVaultStore() {
           setCurrentFetchRows(merged);
           setWorkerTelemetry(buildSnapshot(Date.now()));
 
-          if (!result.ok && result.code === 'rate_limited' && queue.length > 0) {
+          // Supervisor observer call after result stamp
+          const errCode = stampedResult.ok ? undefined : stampedResult.code;
+          const isThrottle = errCode === 'rate_limited';
+          const isSoftBlock = errCode === 'soft_block';
+          const isChallenge = errCode === 'captcha';
+          const directive = sup.observeResult(
+            {
+              ts: Date.now(),
+              host: domain,
+              endpoint: '/users/syncData',
+              ok: stampedResult.ok,
+              statusClass: stampedResult.ok
+                ? '2xx'
+                : isThrottle
+                  ? '429'
+                  : isChallenge
+                    ? '4xx'
+                    : isSoftBlock
+                      ? '2xx'
+                      : 'network',
+              latencyMs: hostDurationMs,
+              payloadValid: stampedResult.ok || (!isSoftBlock && !isChallenge),
+              completenessRatio: stampedResult.ok ? (stampedResult.hasData ? 1 : 0.7) : 0,
+              errorCode: errCode,
+              isThrottleLike: isThrottle,
+              isSoftBlock,
+              isChallenge,
+              workerId: workerIdx + 1,
+              phase: WorkerPhase.SYNCING,
+              phaseDwellMs: hostDurationMs,
+              queueDepth: queue.length,
+            },
+            manualCheckDomainsRef.current[domain]
+          );
+
+          if (directive.manualCheckFlag) {
+            const flag = directive.manualCheckFlag;
+            setManualCheckDomains((prev) => ({ ...prev, [domain]: flag }));
+          } else if (directive.clearManualCheck && manualCheckDomainsRef.current[domain]) {
+            setManualCheckDomains((prev) => {
+              if (!(domain in prev)) return prev;
+              const next = { ...prev };
+              delete next[domain];
+              return next;
+            });
+          }
+
+          if (directive.shouldDeferHost && !deferredOnce.has(domain) && !directive.shouldSuspendHost) {
+            deferredOnce.add(domain);
+            queue.push(domain);
+          }
+
+          dispatchServerPolicyCommands(directive.serverSyncCommands);
+          syncSupervisorUi();
+          maybePollAdvisor(controller.signal);
+
+          if (directive.windowVerdict === 'aborted') {
+            controller.abort();
+            return;
+          }
+
+          // Policy read at every cooldown decision
+          const mult = directive.cooldownMultiplier;
+          if (directive.windowVerdict === 'paused' && queue.length > 0) {
             workerStates[workerIdx] = {
               ...workerStates[workerIdx],
               phase: WorkerPhase.BACKOFF,
               hostStartedAtMs: Date.now(),
               hostElapsedMs: 0,
             };
-            await waitWithAbort(1200);
+            await waitWithAbort(2500);
+          } else if (!result.ok && result.code === 'rate_limited' && queue.length > 0) {
+            workerStates[workerIdx] = {
+              ...workerStates[workerIdx],
+              phase: WorkerPhase.BACKOFF,
+              hostStartedAtMs: Date.now(),
+              hostElapsedMs: 0,
+            };
+            await waitWithAbort(Math.round(1200 * mult));
           } else if (queue.length > 0) {
-            const cooldownMs =
+            const baseCooldown =
               DEFAULT_WORKER_COOLDOWN_MIN_MS +
               Math.floor(Math.random() * DEFAULT_WORKER_COOLDOWN_JITTER_MS);
-            await waitWithAbort(cooldownMs);
+            await waitWithAbort(Math.round(baseCooldown * mult));
           }
         }
 
@@ -834,12 +1092,25 @@ export function useVaultStore() {
       };
 
       try {
-        await Promise.all([runWorker(0), runWorker(1)]);
+        await Promise.all([runWorker(0), runWorker(1), runWorker(2), runWorker(3)]);
       } finally {
         window.clearInterval(ticker);
       }
 
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        if (sup.getWindowVerdict() === 'aborted') {
+          sup.finishRun('Supervisor hard-aborted run on final throttle rung');
+          syncSupervisorUi();
+          setIsFetching(false);
+          setFetchStatusMessage(
+            'Supervisor halted batch after sustained global throttling. Partial results saved.'
+          );
+        }
+        return;
+      }
+
+      sup.finishRun('Fetch run completed');
+      syncSupervisorUi();
 
       const finalBatchRows = [...collected].sort((a, b) => a.domain.localeCompare(b.domain));
       const mergedRows = mergeAccountResults(previousRows, finalBatchRows);
@@ -870,11 +1141,22 @@ export function useVaultStore() {
         `Done. ${okCount} of ${finalBatchRows.length} signed in${skippedSummary}. Saved on this device.`
       );
     },
-    [vaultState.phone, vaultState.password, vaultState.fallbacks, vaultState.lastFetch, rememberAccount]
+    [
+      vaultState.phone,
+      vaultState.password,
+      vaultState.fallbacks,
+      vaultState.lastFetch,
+      rememberAccount,
+      dispatchServerPolicyCommands,
+      syncSupervisorUi,
+      maybePollAdvisor,
+    ]
   );
 
   const stopFetch = useCallback(() => {
     fetchAbortRef.current?.abort();
+    supervisorRef.current?.finishRun('Stopped by user');
+    syncSupervisorUi();
     const batchRows = [...activeBatchRowsRef.current];
     activeBatchRowsRef.current = [];
     if (batchRows.length > 0) {
@@ -905,7 +1187,7 @@ export function useVaultStore() {
         ? `Stopped. ${okCount} of ${batchRows.length} checked sites signed in and saved to your vault.`
         : 'Stopped.'
     );
-  }, []);
+  }, [syncSupervisorUi]);
 
   const viewLastFetch = useCallback(() => {
     if (vaultState.lastFetch) {
@@ -1071,36 +1353,129 @@ export function useVaultStore() {
       }
     }
 
+    const sup = supervisorRef.current!;
+    sup.startRun({
+      runKind: 'intel',
+      transport: 'server',
+      totalHosts: targets.length,
+      initialWorkerCount: 4,
+      manualCheckDomains: manualCheckDomainsRef.current,
+    });
+    syncSupervisorUi();
+
     const queue = [...targets];
     let doneCount = 0;
 
-    const worker = async () => {
+    const waitWithAbort = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (controller.signal.aborted || ms <= 0) {
+          resolve();
+          return;
+        }
+        const timer = window.setTimeout(() => {
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+    const worker = async (workerIdx: number) => {
       while (!controller.signal.aborted) {
+        const targetWorkers = sup.getTargetWorkerCount(4);
+        if (targetWorkers <= 0) break;
+        if (workerIdx >= targetWorkers) {
+          if (queue.length === 0) break;
+          await waitWithAbort(150);
+          continue;
+        }
+
         const domain = queue.shift();
         if (!domain) break;
-        const { status, ms } = await checkSingleSiteStatus(domain);
+        if (sup.isHostSuspended(domain)) continue;
+
+        const { status: rawStatus, ms } = await checkSingleSiteStatus(domain);
         if (controller.signal.aborted) return;
-        const check: DomainCheck = { status, ms, timestamp: Date.now() };
+
+        const isSoftFailure = rawStatus === SiteStatus.DEAD;
+        const prevStatus =
+          intelChecksRef.current[domain]?.status ?? siteStatusesRef.current[domain];
+        const prevSoftCount = sup.getHostState(domain)?.consecutiveSoftFailures ?? 0;
+        const effectiveStatus = resolveNextSiteStatus({
+          previousStatus: prevStatus,
+          incomingStatus: rawStatus,
+          isSoftFailure,
+          consecutiveSoftFailures: isSoftFailure ? prevSoftCount + 1 : 0,
+        }) as SiteStatus;
+
+        const check: DomainCheck = { status: effectiveStatus, ms, timestamp: Date.now() };
         doneCount += 1;
         setIntelChecks((prev) => ({ ...prev, [domain]: check }));
-        setSiteStatuses((prev) => ({ ...prev, [domain]: status }));
+        setSiteStatuses((prev) => ({ ...prev, [domain]: effectiveStatus }));
         setIntelProgressDone(doneCount);
+
+        const directive = sup.observeResult({
+          ts: Date.now(),
+          host: domain,
+          endpoint: '/api/check-status',
+          ok: rawStatus !== SiteStatus.DEAD,
+          statusClass:
+            rawStatus === SiteStatus.REDIRECT
+              ? '3xx'
+              : rawStatus === SiteStatus.DEAD
+                ? 'network'
+                : '2xx',
+          latencyMs: ms,
+          payloadValid: rawStatus !== SiteStatus.DEAD,
+          completenessRatio: rawStatus === SiteStatus.DEAD ? 0 : 1,
+          isThrottleLike: false,
+          isSoftBlock: false,
+          isChallenge: false,
+          workerId: workerIdx + 1,
+          phase: 'INTEL',
+          phaseDwellMs: ms,
+          queueDepth: queue.length,
+        });
+        dispatchServerPolicyCommands(directive.serverSyncCommands);
+        syncSupervisorUi();
+        maybePollAdvisor(controller.signal);
+
+        if (directive.windowVerdict === 'aborted') {
+          controller.abort();
+          return;
+        }
+        if (directive.cooldownMultiplier > 1 && queue.length > 0) {
+          await waitWithAbort(Math.round(150 * directive.cooldownMultiplier));
+        }
       }
     };
 
-    await Promise.all([worker(), worker(), worker(), worker()]);
+    await Promise.all([worker(0), worker(1), worker(2), worker(3)]);
 
     if (!controller.signal.aborted) {
+      sup.finishRun('Intel check completed');
+      syncSupervisorUi();
       setIsIntelChecking(false);
       setIntelNote(`Checked ${targets.length} domain${targets.length === 1 ? '' : 's'}.`);
     }
-  }, [allSites, selectedIntelDomains]);
+  }, [
+    allSites,
+    selectedIntelDomains,
+    dispatchServerPolicyCommands,
+    syncSupervisorUi,
+    maybePollAdvisor,
+  ]);
 
   const stopIntelCheck = useCallback(() => {
     intelAbortRef.current?.abort();
+    supervisorRef.current?.finishRun('Intel check stopped by user');
+    syncSupervisorUi();
     setIsIntelChecking(false);
     setIntelNote('Stopped. Finished checks stay in the list.');
-  }, []);
+  }, [syncSupervisorUi]);
 
   // Bonus Finder operations
   const updateBonusFilters = useCallback(
@@ -1184,12 +1559,22 @@ export function useVaultStore() {
       `${skipPrefix}${force ? 'Force-refreshing' : 'Loading'} public bonuses for ${toFetch.length} domain${toFetch.length === 1 ? '' : 's'} (2 paced workers)…`
     );
 
+    const sup = supervisorRef.current!;
+    sup.startRun({
+      runKind: 'bonuses',
+      transport: transportModeRef.current,
+      totalHosts: toFetch.length,
+      initialWorkerCount: BONUS_WORKER_COUNT,
+      manualCheckDomains: manualCheckDomainsRef.current,
+    });
+    syncSupervisorUi();
+
     const queue = [...toFetch];
+    const deferredOnce = new Set<string>();
     let done = 0;
     let succeeded = 0;
     let failed = 0;
-    let consecutiveThrottle = 0;
-    let pausedByBreaker = false;
+    let abortedBySupervisor = false;
 
     const waitWithAbort = (ms: number) =>
       new Promise<void>((resolve) => {
@@ -1209,20 +1594,33 @@ export function useVaultStore() {
       });
 
     const worker = async (workerIdx: number) => {
-      await waitWithAbort(workerIdx * 250);
+      await waitWithAbort(workerIdx * 200);
       while (!controller.signal.aborted) {
+        const targetWorkers = sup.getTargetWorkerCount(BONUS_WORKER_COUNT);
+        if (targetWorkers <= 0) break;
+        if (workerIdx >= targetWorkers) {
+          if (queue.length === 0) break;
+          await waitWithAbort(150);
+          continue;
+        }
+
         const domain = queue.shift();
         if (!domain) break;
+        if (sup.isHostSuspended(domain)) continue;
+
+        const reqStart = Date.now();
         try {
           const res =
             transportModeRef.current === 'direct'
               ? await loadPublicPromotionsDirect(domain, controller.signal)
               : await loadPublicPromotionsApi(domain, controller.signal, { force });
           if (controller.signal.aborted) return;
+          const latencyMs = Math.max(1, Date.now() - reqStart);
           done += 1;
+          const code = res.ok ? undefined : res.errorCode ?? 'other';
+
           if (res.ok) {
             succeeded += 1;
-            consecutiveThrottle = 0;
             const stamp = res.fetchedAt > 0 ? res.fetchedAt : Date.now();
             setBonusCache((prev) => ({ ...prev, [domain]: res.bonuses }));
             setBonusMeta((prev) => ({ ...prev, [domain]: stamp }));
@@ -1234,35 +1632,91 @@ export function useVaultStore() {
             });
           } else {
             failed += 1;
-            const code = res.errorCode ?? 'other';
-            const message = res.errorMessage || formatBonusFailureShort(code);
+            const errCode = code ?? 'other';
+            const message = res.errorMessage || formatBonusFailureShort(errCode);
             setBonusFailures((prev) => ({
               ...prev,
-              [domain]: { code, message, at: Date.now() },
+              [domain]: { code: errCode, message, at: Date.now() },
             }));
-            if (isThrottleLikeBonusError(code)) {
-              consecutiveThrottle += 1;
-              if (consecutiveThrottle >= BONUS_CIRCUIT_BREAKER_THRESHOLD) {
-                pausedByBreaker = true;
-                controller.abort();
-                return;
-              }
-            } else {
-              consecutiveThrottle = 0;
-            }
           }
           setBonusProgressDone(done);
           if (res.merchantCacheCount > 0) {
             setMerchantCacheCount(res.merchantCacheCount);
           }
 
-          if (!res.ok && res.errorCode === 'rate_limited' && queue.length > 0) {
-            await waitWithAbort(2000);
+          // Supervisor observer call after result stamp (replaces blanket circuit breaker with ladder)
+          const isThrottle = Boolean(!res.ok && code && isThrottleLikeBonusError(code) && code === 'rate_limited');
+          const isSoftBlock = Boolean(!res.ok && code === 'empty_response');
+          const isChallenge = Boolean(!res.ok && code === 'cloudflare');
+          const directive = sup.observeResult(
+            {
+              ts: Date.now(),
+              host: domain,
+              endpoint: '/merchants/getPublicInfo',
+              ok: res.ok,
+              statusClass: res.ok
+                ? '2xx'
+                : isThrottle
+                  ? '429'
+                  : isChallenge
+                    ? '4xx'
+                    : isSoftBlock
+                      ? '2xx'
+                      : 'network',
+              latencyMs,
+              payloadValid: res.ok || (!isSoftBlock && !isChallenge),
+              completenessRatio: res.ok ? (res.bonuses.length > 0 ? 1 : 0.6) : 0,
+              errorCode: code,
+              isThrottleLike: Boolean(!res.ok && code && isThrottleLikeBonusError(code)),
+              isSoftBlock,
+              isChallenge,
+              cached: res.cached,
+              workerId: workerIdx + 1,
+              phase: 'BONUSES',
+              phaseDwellMs: latencyMs,
+              queueDepth: queue.length,
+            },
+            manualCheckDomainsRef.current[domain]
+          );
+
+          if (directive.manualCheckFlag) {
+            const flag = directive.manualCheckFlag;
+            setManualCheckDomains((prev) => ({ ...prev, [domain]: flag }));
+          } else if (directive.clearManualCheck && manualCheckDomainsRef.current[domain]) {
+            setManualCheckDomains((prev) => {
+              if (!(domain in prev)) return prev;
+              const next = { ...prev };
+              delete next[domain];
+              return next;
+            });
+          }
+
+          if (directive.shouldDeferHost && !deferredOnce.has(domain) && !directive.shouldSuspendHost) {
+            deferredOnce.add(domain);
+            queue.push(domain);
+          }
+
+          dispatchServerPolicyCommands(directive.serverSyncCommands);
+          syncSupervisorUi();
+          maybePollAdvisor(controller.signal);
+
+          if (directive.windowVerdict === 'aborted') {
+            abortedBySupervisor = true;
+            controller.abort();
+            return;
+          }
+
+          // Policy read at every cooldown decision
+          const mult = directive.cooldownMultiplier;
+          if (directive.windowVerdict === 'paused' && queue.length > 0) {
+            await waitWithAbort(2500);
+          } else if (!res.ok && res.errorCode === 'rate_limited' && queue.length > 0) {
+            await waitWithAbort(Math.round(2000 * mult));
           } else if (queue.length > 0 && !res.cached) {
-            const cooldownMs =
+            const baseCooldown =
               BONUS_WORKER_COOLDOWN_MIN_MS +
               Math.floor(Math.random() * BONUS_WORKER_COOLDOWN_JITTER_MS);
-            await waitWithAbort(cooldownMs);
+            await waitWithAbort(Math.round(baseCooldown * mult));
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -1270,20 +1724,26 @@ export function useVaultStore() {
       }
     };
 
-    const workers = Array.from({ length: BONUS_WORKER_COUNT }, (_, idx) => worker(idx));
+    const workers = Array.from({ length: SUPERVISOR_CEILINGS.MAX_WORKERS }, (_, idx) =>
+      worker(idx)
+    );
     await Promise.all(workers);
 
-    if (pausedByBreaker) {
+    if (abortedBySupervisor) {
+      sup.finishRun('Supervisor hard-aborted bonus load on final throttle rung');
+      syncSupervisorUi();
       setIsBonusLoading(false);
       setBonusPausedByCooldown(true);
       setBonusProgressDone(done);
       setBonusStatusMessage(
-        `Auto-paused after ${BONUS_CIRCUIT_BREAKER_THRESHOLD} consecutive empty/blocked responses (${succeeded} loaded, ${failed} failed, ${queue.length} remaining). Upstream IP cooldown detected — wait a few minutes, then retry.`
+        `Supervisor halted bonus load on final throttle rung (${succeeded} loaded, ${failed} failed, ${queue.length} remaining). Wait a few minutes, then retry.`
       );
       return;
     }
 
     if (!controller.signal.aborted) {
+      sup.finishRun('Bonus load completed');
+      syncSupervisorUi();
       setIsBonusLoading(false);
       const parts: string[] = [`Loaded ${succeeded} domain${succeeded === 1 ? '' : 's'}`];
       if (skippedFresh.length > 0) parts.push(`${skippedFresh.length} fresh skipped`);
@@ -1291,13 +1751,15 @@ export function useVaultStore() {
       if (failed > 0) parts.push(`${failed} failed (cached data kept)`);
       setBonusStatusMessage(`${parts.join(' · ')}. No password was used.`);
     }
-  }, []);
+  }, [dispatchServerPolicyCommands, syncSupervisorUi, maybePollAdvisor]);
 
   const stopBonusLoad = useCallback(() => {
     bonusAbortRef.current?.abort();
+    supervisorRef.current?.finishRun('Bonus load stopped by user');
+    syncSupervisorUi();
     setIsBonusLoading(false);
     setBonusStatusMessage('Stopped.');
-  }, []);
+  }, [syncSupervisorUi]);
 
   return {
     vaultState,
@@ -1386,6 +1848,15 @@ export function useVaultStore() {
     stopIntelCheck,
     loadBonuses,
     stopBonusLoad,
+    supervisorSnapshot,
+    supervisorRuns,
+    supervisorReplay,
+    setSupervisorMode,
+    toggleSupervisorKillSwitch,
+    rollbackSupervisorPolicy,
+    applySupervisorBaseline,
+    replaySupervisorRun,
+    clearSupervisorReplay,
   };
 }
 

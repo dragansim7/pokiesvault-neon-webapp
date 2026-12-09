@@ -206,3 +206,84 @@ export async function loadPublicPromotionsApi(
     };
   }
 }
+
+export async function syncServerSupervisorPolicy(
+  commands: Array<{
+    host: string;
+    action: string;
+    params?: Record<string, unknown>;
+    resetAll?: boolean;
+    baselinePolicy?: {
+      pacingFloorMs?: number;
+      backoffCurve?: number;
+      retryBudget?: number;
+    };
+  }>
+): Promise<boolean> {
+  if (!commands.length) return true;
+  try {
+    const res = await fetch('/api/supervisor/policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commands }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function requestSupervisorAdvice(
+  payload: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  status: 'idle' | 'ready' | 'advising' | 'offline' | 'budget_exhausted';
+  reason?: string;
+  decision?: unknown;
+  costUsd: number;
+  totalRunCostUsd: number;
+}> {
+  try {
+    const res = await fetch('/api/supervisor/advise', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: 'offline',
+        reason: `http_${res.status}`,
+        costUsd: 0,
+        totalRunCostUsd: 0,
+      };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      status?: 'idle' | 'ready' | 'advising' | 'offline' | 'budget_exhausted';
+      reason?: string;
+      decision?: unknown;
+      costUsd?: number;
+      totalRunCostUsd?: number;
+    };
+    return {
+      ok: Boolean(data.ok),
+      status: data.status ?? 'offline',
+      reason: data.reason,
+      decision: data.decision,
+      costUsd: Number(data.costUsd ?? 0),
+      totalRunCostUsd: Number(data.totalRunCostUsd ?? 0),
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 'offline',
+      reason: 'network_error',
+      costUsd: 0,
+      totalRunCostUsd: 0,
+    };
+  }
+}
+

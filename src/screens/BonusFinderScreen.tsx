@@ -39,6 +39,7 @@ import {
 import { formatRelativeAge } from '../utils/cacheUtils';
 import { formatBonusFailureShort, summarizeBonusFailures } from '../utils/bonusReliability';
 import { ResponsibleGamblingFooter, SiteAvatar } from '../components/SharedComponents';
+import { SupervisorPanel } from '../components/SupervisorPanel';
 
 interface BonusFinderScreenProps {
   store: VaultStore;
@@ -116,6 +117,11 @@ export function BonusFinderScreen({ store, onBackToList }: BonusFinderScreenProp
         Public promotions across the catalogue: signup deposit, signup free, invite/share, daily
         free, and birthday offers. No account login required.
       </p>
+
+      {/* Fetch Supervisor Collapsible Panel */}
+      <div className="mt-4">
+        <SupervisorPanel store={store} contextLabel="Bonuses" />
+      </div>
 
       {/* Control Panel */}
       <section className="vault-surface mt-4 rounded-2xl p-4">

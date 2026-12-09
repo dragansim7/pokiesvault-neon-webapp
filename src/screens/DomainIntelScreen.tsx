@@ -13,6 +13,7 @@ import {
   statusColorClass,
   statusDotClass,
 } from '../components/SharedComponents';
+import { SupervisorPanel } from '../components/SupervisorPanel';
 
 interface DomainIntelScreenProps {
   store: VaultStore;
@@ -138,6 +139,11 @@ export function DomainIntelScreen({ store, onBackToList }: DomainIntelScreenProp
           active={store.intelStatusFilter === SiteStatus.DEAD}
           onClick={() => toggleStatusFilter(SiteStatus.DEAD)}
         />
+      </div>
+
+      {/* Fetch Supervisor Collapsible Panel */}
+      <div className="mt-4">
+        <SupervisorPanel store={store} contextLabel="Intel" />
       </div>
 
       {/* Control Box */}
