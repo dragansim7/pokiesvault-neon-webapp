@@ -1,0 +1,197 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #050507;
+  --panel: #0C0C0E;
+  --panel2: #141418;
+  --fg: #F5F5F7;
+  --muted: #92929E;
+  --faint: #7E7E8B;
+  --cyan: #00E5FF;
+  --violet: #7B5CFF;
+  --pink: #FF2FB0;
+  --ink: #070708;
+  --live: #3DDC97;
+  --slow: #E2B657;
+  --dead: #FF6C82;
+  --border: rgba(245, 245, 247, 0.14);
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    min-height: 100dvh;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: 'Outfit', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    overscroll-behavior-y: none;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  button,
+  a,
+  input,
+  select,
+  label {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+  }
+}
+
+/* Skip to main content link for keyboard & screen-reader accessibility */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 1rem;
+  z-index: 100;
+  border-radius: 0.75rem;
+  background: var(--cyan);
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 0.875rem;
+  padding: 0.625rem 1rem;
+  text-decoration: none;
+  transition: top 150ms ease;
+}
+
+.skip-link:focus {
+  top: max(0.75rem, env(safe-area-inset-top));
+}
+
+/* Safe-area utilities for iOS notch / Dynamic Island & Android gesture bars */
+.safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.font-mono-code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.vault-gradient-text {
+  background: linear-gradient(90deg, var(--cyan), var(--violet), var(--pink));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.vault-gradient-bg {
+  background: linear-gradient(90deg, var(--cyan), var(--violet), var(--pink));
+}
+
+.swatch-vault {
+  background: linear-gradient(135deg, #00e5ff, #7b5cff, #ff2fb0);
+}
+
+.swatch-emerald {
+  background: linear-gradient(135deg, #2ee8a5, #00c4d4, #a8e063);
+}
+
+.swatch-arctic {
+  background: linear-gradient(135deg, #38bdf8, #818cf8, #e0f2fe);
+}
+
+.swatch-ember {
+  background: linear-gradient(135deg, #ff7043, #ff2d78, #ffb74d);
+}
+
+.swatch-royal {
+  background: linear-gradient(135deg, #f5c542, #a855f7, #f472b6);
+}
+
+.swatch-amber {
+  background: linear-gradient(135deg, #f59e0b, #fb923c, #fcd34d);
+}
+
+.vault-surface {
+  background-color: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.vault-surface-elevated {
+  background-color: var(--panel2);
+  border: 1px solid var(--border);
+}
+
+.vault-input {
+  background-color: var(--panel2);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+/* Prevent iOS Safari automatic zoom on focused inputs */
+@media (max-width: 639px) {
+  .vault-input {
+    font-size: 16px;
+  }
+}
+
+.vault-input::placeholder {
+  color: var(--faint);
+}
+
+.vault-input:focus {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--cyan) 35%, transparent);
+}
+
+/* Native accessible progress bar styled with theme gradient */
+.vault-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 0.375rem;
+  overflow: hidden;
+  border: none;
+  border-radius: 9999px;
+  background-color: var(--panel2);
+}
+
+.vault-progress::-webkit-progress-bar {
+  background-color: var(--panel2);
+  border-radius: 9999px;
+}
+
+.vault-progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--cyan), var(--violet), var(--pink));
+  border-radius: 9999px;
+  transition: width 150ms ease;
+}
+
+.vault-progress::-moz-progress-bar {
+  background: linear-gradient(90deg, var(--cyan), var(--violet), var(--pink));
+  border-radius: 9999px;
+}
+
+/* Respect OS-level reduced motion preference on iOS, Android, macOS, Windows */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
