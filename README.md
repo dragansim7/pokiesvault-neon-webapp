@@ -19,3 +19,14 @@ npm run dev
 ```
 
 The server listens on `http://0.0.0.0:3000`.
+
+## Deploying to Render
+
+The app runs as a Node web service: Express serves the Vite build from `dist` and handles the API routes.
+
+1. In Render, choose **New → Blueprint**, connect this GitHub repository, and apply the `render.yaml` Blueprint.
+2. Set `GEMINI_API_KEY` in the service's **Environment** settings. Keep the key private; do not commit it to the repository.
+3. Render builds with `npm ci && npm run build` and starts the production server with `npm start`. The Blueprint deploys from `main` and enables deploys when new commits are pushed.
+4. To use a custom domain, first register/purchase it through a domain registrar. In Render, open the service's **Settings → Custom Domains** and add your domain (for example, both `example.com` and `www.example.com`). At your registrar or DNS provider, add the DNS records Render displays for those names. Render provisions HTTPS after DNS is verified.
+
+The included Blueprint uses Render's free web-service plan. Free services can spin down when idle, so the first request after inactivity may take longer.

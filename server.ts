@@ -1176,7 +1176,7 @@ export class ErrorOverlay extends HTMLElement {}
     app.use(vite.middlewares);
   }
 
-  const port = 3000;
+  const port = process.env.PORT ? Number(process.env.PORT) : 3000;
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Pokies Vault running on http://0.0.0.0:${port}`);
   });
