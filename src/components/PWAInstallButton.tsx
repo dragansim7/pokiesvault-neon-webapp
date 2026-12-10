@@ -63,7 +63,7 @@ export function PWAInstallButton({
           type="button"
           onClick={handleClick}
           aria-label="Install Pokies Vault app"
-          className="flex min-h-[44px] min-w-[44px] cursor-pointer flex-col items-center justify-center rounded-xl border border-[var(--cyan)]/60 bg-[var(--ink)] px-2.5 py-1.5 text-[var(--cyan)] transition-colors hover:border-[var(--cyan)] hover:bg-[var(--cyan)]/10"
+          className="vault-topbar-btn flex min-h-[44px] min-w-[44px] cursor-pointer flex-col items-center justify-center rounded-xl border border-[var(--cyan)]/60 bg-[var(--ink)] px-2.5 py-1.5 text-[var(--cyan)] transition-colors hover:border-[var(--cyan)] hover:bg-[var(--cyan)]/10"
         >
           <Download className="h-4 w-4" aria-hidden="true" />
           <span className="mt-0.5 text-[9px] font-bold tracking-wider">INSTALL</span>

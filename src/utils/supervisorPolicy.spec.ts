@@ -189,14 +189,20 @@ describe('supervisorPolicy ceiling validation & transport gating', () => {
     let buf = createDefaultRingBuffer(now);
     expect(buf.mode).toBe('shadow');
     expect(buf.currentPolicy.version).toBe(1);
-
-    pushPolicyVersion(buf, { ...buf.currentPolicy, workerCount: 3, pacingFloorMs: 500 }, 'tune', now + 1000);
-    expect(buf.currentPolicy.version).toBe(2);
     expect(buf.currentPolicy.workerCount).toBe(3);
+    expect(buf.currentPolicy.pacingFloorMs).toBe(600);
+    expect(buf.currentPolicy.retryBudget).toBe(2);
+    expect(buf.currentPolicy.backoffCurve).toBe(2);
+
+    pushPolicyVersion(buf, { ...buf.currentPolicy, workerCount: 4, pacingFloorMs: 500 }, 'tune', now + 1000);
+    expect(buf.currentPolicy.version).toBe(2);
+    expect(buf.currentPolicy.workerCount).toBe(4);
+    expect(buf.currentPolicy.pacingFloorMs).toBe(500);
 
     const rolled = rollbackPolicyVersion(buf, undefined, now + 2000);
     expect(rolled).not.toBeNull();
-    expect(buf.currentPolicy.workerCount).toBe(2);
+    expect(buf.currentPolicy.workerCount).toBe(3);
+    expect(buf.currentPolicy.pacingFloorMs).toBe(600);
     expect(buf.currentPolicy.version).toBe(3);
 
     for (let i = 0; i < 25; i++) {

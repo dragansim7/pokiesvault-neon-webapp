@@ -138,6 +138,11 @@ export interface SupervisorLiveSnapshot {
   successPerRequest: number;
   throughputPerSec: number;
   consecutiveThrottles: number;
+  totalThrottles: number;
+  totalSoftBlocks: number;
+  totalChallenges: number;
+  newChallengedHosts: string[];
+  pushbackDetected: boolean;
   phaseDwellMs: Record<string, number>;
   hosts: SupervisorHostMetrics[];
   recentDecisions: SupervisorDecisionLogEntry[];
@@ -313,8 +318,190 @@ export class FetchSupervisor {
       pinnedGoodPolicy: clonePolicy(rolled),
     };
     this.pendingVerifications = [];
+    for (const h of this.hostMap.values()) {
+      h.pacingFloorMs = rolled.pacingFloorMs;
+    }
+    if (this.activeRun) {
+      this.recordDecision({
+        ts: this.nowFn(),
+        source: 'guardrail',
+        host: '*',
+        action: 'set_pacing_floor_ms',
+        proposedParams: { pacingFloorMs: rolled.pacingFloorMs },
+        appliedParams: { pacingFloorMs: rolled.pacingFloorMs },
+        applied: true,
+        expectedEffect: `Restore policy v${rolled.version}`,
+        rationale: `Rolled back to policy v${rolled.version} (${rolled.workerCount}w · ${rolled.pacingFloorMs}ms floor · retry ${rolled.retryBudget} · curve ${rolled.backoffCurve}×)`,
+        outcome: 'reverted',
+      });
+    }
     this.persist();
     return true;
+  }
+
+  setPacingFloorMs(
+    nextFloorMs: number,
+    reason?: string
+  ): { applied: boolean; blockedByKillSwitch?: boolean; commands: ServerPolicySyncCommand[] } {
+    const now = this.nowFn();
+    const clamped = clampNumber(
+      Math.round(nextFloorMs),
+      SUPERVISOR_CEILINGS.MIN_PACING_FLOOR_MS,
+      SUPERVISOR_CEILINGS.MAX_PACING_FLOOR_MS
+    );
+
+    if (this.buffer.killSwitch) {
+      if (this.activeRun) {
+        this.recordDecision({
+          ts: now,
+          source: 'guardrail',
+          host: '*',
+          action: 'set_pacing_floor_ms',
+          proposedParams: { pacingFloorMs: clamped },
+          appliedParams: null,
+          applied: false,
+          expectedEffect: `Adjust pacing floor to ${clamped}ms`,
+          rationale: `Blocked pacing floor change (${clamped}ms): kill switch pins policy v${this.buffer.pinnedGoodPolicy.version}`,
+          outcome: 'blocked',
+        });
+      }
+      return { applied: false, blockedByKillSwitch: true, commands: [] };
+    }
+
+    const prevFloorMs = this.buffer.currentPolicy.pacingFloorMs;
+    if (clamped === prevFloorMs) {
+      return { applied: false, commands: [] };
+    }
+
+    const next = clonePolicy(this.buffer.currentPolicy);
+    next.pacingFloorMs = clamped;
+    next.baseCooldownMs = clamped;
+    const label =
+      reason ||
+      (clamped < prevFloorMs
+        ? `Manual speedup tuning: pacing floor ${prevFloorMs}ms → ${clamped}ms`
+        : `Manual conservative tuning: pacing floor ${prevFloorMs}ms → ${clamped}ms`);
+
+    pushPolicyVersion(this.buffer, next, label, now);
+
+    for (const h of this.hostMap.values()) {
+      if (h.state === 'throttled' || h.state === 'soft_blocked') {
+        h.pacingFloorMs = Math.max(h.pacingFloorMs, clamped);
+      } else {
+        h.pacingFloorMs = clamped;
+      }
+    }
+
+    if (this.activeRun) {
+      this.recordDecision({
+        ts: now,
+        source: 'guardrail',
+        host: '*',
+        action: 'set_pacing_floor_ms',
+        proposedParams: { pacingFloorMs: clamped },
+        appliedParams: { pacingFloorMs: clamped },
+        applied: true,
+        expectedEffect:
+          clamped < prevFloorMs
+            ? 'Careful monitored speedup (reversible via Rollback)'
+            : 'Restore safer conservative pacing floor',
+        rationale: label,
+        outcome: 'pending',
+      });
+    }
+
+    this.persist();
+    return {
+      applied: true,
+      commands: [
+        {
+          host: '*',
+          action: 'set_pacing_floor_ms',
+          params: { pacingFloorMs: clamped },
+        },
+      ],
+    };
+  }
+
+  setWorkerCount(
+    nextWorkers: number,
+    reason?: string
+  ): { applied: boolean; blockedByKillSwitch?: boolean; blockedByChallenge?: boolean } {
+    const now = this.nowFn();
+    const clamped = clampNumber(
+      Math.round(nextWorkers),
+      SUPERVISOR_CEILINGS.MIN_WORKERS,
+      SUPERVISOR_CEILINGS.MAX_WORKERS
+    );
+
+    if (this.buffer.killSwitch) {
+      if (this.activeRun) {
+        this.recordDecision({
+          ts: now,
+          source: 'guardrail',
+          host: '*',
+          action: 'set_worker_count',
+          proposedParams: { workerCount: clamped },
+          appliedParams: null,
+          applied: false,
+          expectedEffect: `Set active workers to ${clamped}`,
+          rationale: `Blocked worker count change (${clamped}w): kill switch pins policy v${this.buffer.pinnedGoodPolicy.version}`,
+          outcome: 'blocked',
+        });
+      }
+      return { applied: false, blockedByKillSwitch: true };
+    }
+
+    const prevWorkers = this.buffer.currentPolicy.workerCount;
+    if (clamped === prevWorkers) {
+      return { applied: false };
+    }
+
+    if (clamped > prevWorkers && this.anyHostChallenged()) {
+      if (this.activeRun) {
+        this.recordDecision({
+          ts: now,
+          source: 'guardrail',
+          host: '*',
+          action: 'set_worker_count',
+          proposedParams: { workerCount: clamped },
+          appliedParams: null,
+          applied: false,
+          expectedEffect: `Increase active workers to ${clamped}`,
+          rationale: `Blocked worker increase (${prevWorkers}w → ${clamped}w) while a host is in challenged state`,
+          outcome: 'blocked',
+        });
+      }
+      return { applied: false, blockedByChallenge: true };
+    }
+
+    const next = clonePolicy(this.buffer.currentPolicy);
+    next.workerCount = clamped;
+    const label =
+      reason || `Manual worker dial: ${prevWorkers} → ${clamped} active worker${clamped === 1 ? '' : 's'}`;
+
+    pushPolicyVersion(this.buffer, next, label, now);
+
+    if (this.activeRun) {
+      this.recordDecision({
+        ts: now,
+        source: 'guardrail',
+        host: '*',
+        action: 'set_worker_count',
+        proposedParams: { workerCount: clamped },
+        appliedParams: { workerCount: clamped },
+        applied: true,
+        expectedEffect:
+          clamped > prevWorkers
+            ? `Enable W#${clamped} (${clamped}/4 active workers)`
+            : `Gate workers down to ${clamped}/4`,
+        rationale: label,
+        outcome: 'pending',
+      });
+    }
+
+    this.persist();
+    return { applied: true };
   }
 
   applyRecommendedBaseline(baseline: {
@@ -322,7 +509,7 @@ export class FetchSupervisor {
     pacingFloorMs: number;
     backoffCurve: number;
     retryBudget: number;
-  }): void {
+  }): ServerPolicySyncCommand[] {
     const next = clonePolicy(this.buffer.currentPolicy);
     next.workerCount = clampNumber(
       Math.round(baseline.workerCount),
@@ -334,6 +521,7 @@ export class FetchSupervisor {
       SUPERVISOR_CEILINGS.MIN_PACING_FLOOR_MS,
       SUPERVISOR_CEILINGS.MAX_PACING_FLOOR_MS
     );
+    next.baseCooldownMs = next.pacingFloorMs;
     next.backoffCurve = clampNumber(
       baseline.backoffCurve,
       SUPERVISOR_CEILINGS.MIN_BACKOFF_CURVE,
@@ -347,7 +535,23 @@ export class FetchSupervisor {
     next.hostOverrides = {};
     const stamped = pushPolicyVersion(this.buffer, next, 'Applied post-run recommended baseline', this.nowFn());
     this.buffer.pinnedGoodPolicy = clonePolicy(stamped);
+    for (const h of this.hostMap.values()) {
+      h.pacingFloorMs = stamped.pacingFloorMs;
+    }
     this.persist();
+    return [
+      {
+        host: '*',
+        action: 'set_pacing_floor_ms',
+        params: { pacingFloorMs: stamped.pacingFloorMs },
+        resetAll: true,
+        baselinePolicy: {
+          pacingFloorMs: stamped.pacingFloorMs,
+          backoffCurve: stamped.backoffCurve,
+          retryBudget: stamped.retryBudget,
+        },
+      },
+    ];
   }
 
   startRun(params: {
@@ -429,11 +633,24 @@ export class FetchSupervisor {
     return runId;
   }
 
-  getTargetWorkerCount(fallback = 2): number {
-    if (!this.activeRun) return fallback;
+  getTargetWorkerCount(fallback = 3): number {
+    if (!this.activeRun) {
+      return clampNumber(
+        this.getPolicy().workerCount,
+        SUPERVISOR_CEILINGS.MIN_WORKERS,
+        SUPERVISOR_CEILINGS.MAX_WORKERS
+      );
+    }
     if (this.windowVerdict === 'aborted') return 0;
     if (this.windowVerdict === 'paused') return 1;
     if (this.buffer.mode === 'dry_run' || this.buffer.mode === 'shadow') {
+      if (this.buffer.policyHistory.length > 1) {
+        return clampNumber(
+          this.getPolicy().workerCount,
+          SUPERVISOR_CEILINGS.MIN_WORKERS,
+          SUPERVISOR_CEILINGS.MAX_WORKERS
+        );
+      }
       return clampNumber(fallback, SUPERVISOR_CEILINGS.MIN_WORKERS, SUPERVISOR_CEILINGS.MAX_WORKERS);
     }
     return clampNumber(
@@ -1166,6 +1383,18 @@ export class FetchSupervisor {
     const elapsedSec = this.activeRun ? Math.max(0.001, (now - this.activeRun.startedAt) / 1000) : 1;
     const latestRun = this.buffer.runs.length > 0 ? this.buffer.runs[this.buffer.runs.length - 1] : null;
 
+    const sortedHosts = Array.from(this.hostMap.values())
+      .sort((a, b) => this.hostSeverityRank(b.state) - this.hostSeverityRank(a.state));
+    const newChallengedHosts = sortedHosts
+      .filter((h) => h.state === 'challenged')
+      .map((h) => h.host);
+    const pushbackDetected =
+      this.consecutiveThrottles > 0 ||
+      this.totalThrottles > 0 ||
+      this.totalSoftBlocks > 0 ||
+      this.totalChallenges > 0 ||
+      newChallengedHosts.length > 0;
+
     return {
       active: Boolean(this.activeRun),
       runId: this.activeRun?.runId ?? null,
@@ -1195,10 +1424,13 @@ export class FetchSupervisor {
       successPerRequest: this.totalRequests > 0 ? this.totalSuccesses / this.totalRequests : 1,
       throughputPerSec: this.activeRun ? Number((this.totalRequests / elapsedSec).toFixed(2)) : 0,
       consecutiveThrottles: this.consecutiveThrottles,
+      totalThrottles: this.totalThrottles,
+      totalSoftBlocks: this.totalSoftBlocks,
+      totalChallenges: this.totalChallenges,
+      newChallengedHosts,
+      pushbackDetected,
       phaseDwellMs: { ...this.phaseDwellMs },
-      hosts: Array.from(this.hostMap.values())
-        .sort((a, b) => this.hostSeverityRank(b.state) - this.hostSeverityRank(a.state))
-        .slice(0, 40),
+      hosts: sortedHosts.slice(0, 40),
       recentDecisions: (this.activeRun?.decisions ?? latestRun?.decisions ?? []).slice(-30).reverse(),
       latestReport: latestRun?.report ?? null,
       historyCount: this.buffer.runs.length,
@@ -1822,7 +2054,7 @@ export class FetchSupervisor {
       this.totalChallenges > 0 || this.totalThrottles >= 3
         ? Math.max(SUPERVISOR_CEILINGS.MIN_WORKERS, Math.min(2, run.finalPolicy.workerCount))
         : this.totalThrottles === 0 && successRate >= 0.92 && totalRequests >= 10
-          ? Math.min(SUPERVISOR_CEILINGS.MAX_WORKERS, Math.max(2, run.finalPolicy.workerCount))
+          ? Math.min(SUPERVISOR_CEILINGS.MAX_WORKERS, Math.max(3, run.finalPolicy.workerCount))
           : run.finalPolicy.workerCount;
 
     const recommendedFloor =

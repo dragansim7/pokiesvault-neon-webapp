@@ -9,6 +9,7 @@ import {
   BonusView,
   CatalogSite,
   PublicBonus,
+  SiteGroup,
   SortMode,
   WalletView,
 } from '../types';
@@ -1336,3 +1337,114 @@ export function computeFetchDiffs(
   }
   return diffs;
 }
+
+export const LATEST_CATALOGUE_URL =
+  'https://intel.bestpokieslist.online/public/homepage-catalogue.json';
+
+export interface LatestCatalogueRow {
+  domain: string;
+  group: string;
+  addedAt: string;
+  community: number;
+  aliases: string[];
+}
+
+export interface ParsedLatestCatalogue {
+  rows: LatestCatalogueRow[];
+  domains: string[];
+}
+
+function compareAddedAtDesc(a: string, b: string): number {
+  const timeA = Date.parse(a);
+  const timeB = Date.parse(b);
+  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+    return timeB - timeA;
+  }
+  return b.localeCompare(a);
+}
+
+export function parseLatestCataloguePayload(payload: unknown): ParsedLatestCatalogue {
+  const rawDomains =
+    payload &&
+    typeof payload === 'object' &&
+    Array.isArray((payload as { domains?: unknown }).domains)
+      ? ((payload as { domains: unknown[] }).domains as unknown[])
+      : [];
+
+  const rows: LatestCatalogueRow[] = [];
+  for (const item of rawDomains) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const domain = typeof rec.domain === 'string' ? rec.domain.trim() : '';
+    const addedAt = typeof rec.addedAt === 'string' ? rec.addedAt.trim() : '';
+    if (!domain || !addedAt) continue;
+
+    const group = typeof rec.group === 'string' ? rec.group : '';
+    const community =
+      typeof rec.community === 'number' && Number.isFinite(rec.community) ? rec.community : 0;
+    const aliases = Array.isArray(rec.aliases)
+      ? rec.aliases.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+
+    rows.push({
+      domain,
+      group,
+      addedAt,
+      community,
+      aliases,
+    });
+  }
+
+  rows.sort((a, b) => compareAddedAtDesc(a.addedAt, b.addedAt));
+
+  const seen = new Set<string>();
+  const domains: string[] = [];
+  for (const row of rows) {
+    const normalized = normalizeDomain(row.domain);
+    if (!isPublicDomain(normalized) || seen.has(normalized)) continue;
+    seen.add(normalized);
+    domains.push(normalized);
+  }
+
+  return { rows, domains };
+}
+
+export function mergeLatestDomainsIntoCustom(params: {
+  existingDomains: string[];
+  currentCustom: CatalogSite[];
+  incomingDomains: string[];
+  nowIso?: string;
+}): { nextCustom: CatalogSite[]; addedCount: number } {
+  const existingSet = new Set<string>();
+  for (const domain of params.existingDomains) {
+    const normalized = normalizeDomain(domain);
+    if (normalized) existingSet.add(normalized);
+  }
+  for (const site of params.currentCustom) {
+    const normalized = normalizeDomain(site.domain);
+    if (normalized) existingSet.add(normalized);
+  }
+
+  const stamp = params.nowIso ?? new Date().toISOString();
+  const appended: CatalogSite[] = [];
+  for (const incoming of params.incomingDomains) {
+    const normalized = normalizeDomain(incoming);
+    if (!isPublicDomain(normalized) || existingSet.has(normalized)) continue;
+    existingSet.add(normalized);
+    appended.push({
+      domain: normalized,
+      group: SiteGroup.CUSTOM,
+      addedAt: stamp,
+    });
+  }
+
+  if (appended.length === 0) {
+    return { nextCustom: params.currentCustom, addedCount: 0 };
+  }
+
+  return {
+    nextCustom: [...params.currentCustom, ...appended],
+    addedCount: appended.length,
+  };
+}
+

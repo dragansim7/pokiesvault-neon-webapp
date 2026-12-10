@@ -18,6 +18,7 @@ describe('30-minute virtual-clock soak against >2 RPS 429 stub host', () => {
     // Initial server pacing floor starts at 350ms (which at 2 workers can burst >2 RPS);
     // once the stub emits an initial 429, the supervisor steps concurrency to 1 and widens
     // pacing floor >= 700ms so subsequent supervisor-steered traffic stays strictly <= 2 RPS.
+    buf.currentPolicy.pacingFloorMs = 350;
     const sup = new FetchSupervisor({ initialBuffer: buf, nowFn: () => clock });
     sup.startRun({
       runKind: 'bonuses',

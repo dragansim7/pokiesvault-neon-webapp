@@ -343,4 +343,174 @@ describe('FetchSupervisor ladders, guardrails, auto-revert, and replay', () => {
     expect(replay.matchedVerdict).toBe(true);
     expect(replay.matchedHostStates).toBe(true);
   });
+
+  it('supports conservative reversible pacing floor tuning guarded by ceilings and kill switch', () => {
+    let clock = 1_700_000_000_000;
+    const sup = new FetchSupervisor({ nowFn: () => clock });
+
+    // Baseline defaults: 3 workers (W#1-W#3), 600ms floor, Retry 2, Curve 2x
+    let snap = sup.getLiveSnapshot();
+    expect(snap.workerCount).toBe(3);
+    expect(snap.pacingFloorMs).toBe(600);
+    expect(snap.retryBudget).toBe(2);
+    expect(snap.backoffCurve).toBe(2);
+    expect(snap.canRollback).toBe(false);
+
+    // Step down to 500ms monitored preset -> versioned, reversible
+    clock += 1000;
+    const res500 = sup.setPacingFloorMs(500);
+    expect(res500.applied).toBe(true);
+    expect(res500.commands[0]?.params.pacingFloorMs).toBe(500);
+    snap = sup.getLiveSnapshot();
+    expect(snap.pacingFloorMs).toBe(500);
+    expect(snap.policyVersion).toBe(2);
+    expect(snap.canRollback).toBe(true);
+
+    // Respect >= 60ms hard ceiling
+    clock += 1000;
+    const resClamped = sup.setPacingFloorMs(20);
+    expect(resClamped.applied).toBe(true);
+    expect(sup.getLiveSnapshot().pacingFloorMs).toBe(SUPERVISOR_CEILINGS.MIN_PACING_FLOOR_MS);
+
+    // Rollback restores prior 500ms version
+    clock += 1000;
+    expect(sup.rollbackPolicy()).toBe(true);
+    expect(sup.getLiveSnapshot().pacingFloorMs).toBe(500);
+
+    // Engage kill switch -> snaps back to pinned baseline (500ms) and blocks tuning
+    clock += 1000;
+    sup.toggleKillSwitch(true);
+    expect(sup.getLiveSnapshot().pacingFloorMs).toBe(500); // pinnedGoodPolicy was updated on rollback
+    const blocked = sup.setPacingFloorMs(450);
+    expect(blocked.applied).toBe(false);
+    expect(blocked.blockedByKillSwitch).toBe(true);
+    expect(sup.getLiveSnapshot().pacingFloorMs).toBe(500);
+
+    // Release kill switch and restore 600ms baseline
+    sup.toggleKillSwitch(false);
+    const restored = sup.setPacingFloorMs(600);
+    expect(restored.applied).toBe(true);
+    expect(sup.getLiveSnapshot().pacingFloorMs).toBe(600);
+  });
+
+  it('enables W#3 by default and supports live worker count dialing with guardrails', () => {
+    let clock = 1_700_000_000_000;
+    const sup = new FetchSupervisor({ nowFn: () => clock });
+    sup.startRun({ runKind: 'fetch', transport: 'direct', totalHosts: 10, initialWorkerCount: 3 });
+
+    // W#3 (index 2) is active by default in Shadow mode too
+    expect(sup.getTargetWorkerCount(3)).toBe(3);
+
+    // User dials up to 4 workers -> immediately honored even in Shadow mode
+    clock += 1000;
+    const to4 = sup.setWorkerCount(4);
+    expect(to4.applied).toBe(true);
+    expect(sup.getTargetWorkerCount(3)).toBe(4);
+
+    // Rollback restores 3 workers
+    clock += 1000;
+    expect(sup.rollbackPolicy()).toBe(true);
+    expect(sup.getTargetWorkerCount(3)).toBe(3);
+
+    // Challenged host blocks increasing workers, but allows dialing down
+    clock += 1000;
+    sup.observeResult({
+      ts: clock,
+      host: 'cf-wall.com',
+      endpoint: '/users/syncData',
+      ok: false,
+      statusClass: '4xx',
+      httpStatus: 403,
+      latencyMs: 120,
+      payloadValid: false,
+      completenessRatio: 0,
+      errorCode: 'captcha',
+      isThrottleLike: false,
+      isSoftBlock: false,
+      isChallenge: true,
+    });
+    const blockedUp = sup.setWorkerCount(4);
+    expect(blockedUp.applied).toBe(false);
+    expect(blockedUp.blockedByChallenge).toBe(true);
+    expect(sup.getTargetWorkerCount(3)).toBe(3);
+
+    const dialDown = sup.setWorkerCount(2);
+    expect(dialDown.applied).toBe(true);
+    expect(sup.getTargetWorkerCount(3)).toBe(2);
+
+    // Kill switch blocks worker changes
+    sup.toggleKillSwitch(true);
+    const blockedKs = sup.setWorkerCount(3);
+    expect(blockedKs.applied).toBe(false);
+    expect(blockedKs.blockedByKillSwitch).toBe(true);
+  });
+
+  it('surfaces pushback counts and new challenged hosts in live snapshot', () => {
+    let clock = 1_700_000_000_000;
+    const buf = createDefaultRingBuffer(clock);
+    buf.mode = 'active';
+    const sup = new FetchSupervisor({ initialBuffer: buf, nowFn: () => clock });
+    sup.startRun({ runKind: 'fetch', transport: 'direct', totalHosts: 5, initialWorkerCount: 3 });
+
+    expect(sup.getLiveSnapshot().pushbackDetected).toBe(false);
+
+    clock += 500;
+    sup.observeResult({
+      ts: clock,
+      host: 'limit.com',
+      endpoint: '/users/syncData',
+      ok: false,
+      statusClass: '429',
+      httpStatus: 429,
+      latencyMs: 200,
+      payloadValid: false,
+      completenessRatio: 0,
+      errorCode: 'rate_limited',
+      isThrottleLike: true,
+      isSoftBlock: false,
+      isChallenge: false,
+    });
+
+    clock += 500;
+    sup.observeResult({
+      ts: clock,
+      host: 'soft.com',
+      endpoint: '/users/syncData',
+      ok: false,
+      statusClass: '2xx',
+      httpStatus: 200,
+      latencyMs: 180,
+      payloadValid: false,
+      completenessRatio: 0,
+      errorCode: 'soft_block',
+      isThrottleLike: false,
+      isSoftBlock: true,
+      isChallenge: false,
+    });
+
+    clock += 500;
+    sup.observeResult({
+      ts: clock,
+      host: 'cf.com',
+      endpoint: '/users/syncData',
+      ok: false,
+      statusClass: '4xx',
+      httpStatus: 403,
+      latencyMs: 150,
+      payloadValid: false,
+      completenessRatio: 0,
+      errorCode: 'captcha',
+      isThrottleLike: false,
+      isSoftBlock: false,
+      isChallenge: true,
+    });
+
+    const snap = sup.getLiveSnapshot();
+    expect(snap.pushbackDetected).toBe(true);
+    expect(snap.totalThrottles).toBe(1);
+    expect(snap.totalSoftBlocks).toBe(1);
+    expect(snap.totalChallenges).toBe(1);
+    expect(snap.newChallengedHosts).toContain('cf.com');
+  });
 });
+

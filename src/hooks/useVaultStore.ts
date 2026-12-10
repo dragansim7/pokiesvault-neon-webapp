@@ -46,8 +46,11 @@ import {
 import {
   computeFetchDiffs,
   isPublicDomain,
+  LATEST_CATALOGUE_URL,
+  mergeLatestDomainsIntoCustom,
   normalizeDomain,
   parseBulkDomains,
+  parseLatestCataloguePayload,
   resolveNextSiteStatus,
 } from '../utils/vaultLogic';
 import { mergeAccountResults } from '../utils/cacheUtils';
@@ -174,9 +177,11 @@ export function useVaultStore() {
     const fallbacks = Array.isArray(saved.fallbacks)
       ? [0, 1, 2].map((i) => saved.fallbacks?.[i] ?? { phone: '', password: '' })
       : DEFAULT_FALLBACKS;
+    const resolvedThemeId = getThemeById(saved.themeId ?? DEFAULT_VAULT_STATE.themeId).id;
     return {
       ...DEFAULT_VAULT_STATE,
       ...saved,
+      themeId: resolvedThemeId,
       fallbacks,
     };
   });
@@ -203,8 +208,26 @@ export function useVaultStore() {
   // Fetch Supervisor controller (localStorage ring buffer under pokies_vault_supervisor_v1)
   const supervisorRef = useRef<FetchSupervisor | null>(null);
   if (!supervisorRef.current) {
+    const initialBuf = loadSupervisorBufferFromStorage();
+    // Upgrade legacy untuned 2-worker default in localStorage so W#3 is immediately enabled,
+    // while preserving any explicit manual worker dial chosen by the user.
+    const hasManualWorkerChoice = initialBuf.policyHistory.some((h) =>
+      h.reason.toLowerCase().includes('worker')
+    );
+    if (!hasManualWorkerChoice && initialBuf.currentPolicy.workerCount === 2) {
+      initialBuf.currentPolicy.workerCount = 3;
+      if (initialBuf.pinnedGoodPolicy.workerCount === 2) {
+        initialBuf.pinnedGoodPolicy.workerCount = 3;
+      }
+      for (const entry of initialBuf.policyHistory) {
+        if (entry.policy.workerCount === 2) {
+          entry.policy.workerCount = 3;
+        }
+      }
+      saveSupervisorBufferToStorage(initialBuf);
+    }
     supervisorRef.current = new FetchSupervisor({
-      initialBuffer: loadSupervisorBufferFromStorage(),
+      initialBuffer: initialBuf,
       onPersist: saveSupervisorBufferToStorage,
     });
   }
@@ -322,10 +345,12 @@ export function useVaultStore() {
   const [intelFilter, setIntelFilter] = useState('');
   const [intelStatusFilter, setIntelStatusFilterState] = useState<IntelStatusFilter>(null);
   const [isIntelChecking, setIsIntelChecking] = useState(false);
+  const [isLoadingLatestList, setIsLoadingLatestList] = useState(false);
   const [intelProgressDone, setIntelProgressDone] = useState(0);
   const [intelProgressTotal, setIntelProgressTotal] = useState(0);
   const [intelNote, setIntelNote] = useState('');
   const [intelError, setIntelError] = useState('');
+  const latestListInFlightRef = useRef(false);
 
   // Bonus Finder UI state
   const [bonusQuery, setBonusQuery] = useState('');
@@ -369,10 +394,12 @@ export function useVaultStore() {
   const transportModeRef = useRef<FetchTransportMode>(transportMode);
   transportModeRef.current = transportMode;
 
-  // Apply CSS custom properties whenever theme changes
+  // Apply CSS custom properties and data-theme attribute whenever theme changes
   useEffect(() => {
     const theme = getThemeById(vaultState.themeId);
-    const root = document.documentElement.style;
+    const html = document.documentElement;
+    html.dataset.theme = theme.id;
+    const root = html.style;
     root.setProperty('--bg', theme.bg);
     root.setProperty('--panel', theme.panel);
     root.setProperty('--panel2', theme.panel2);
@@ -387,6 +414,11 @@ export function useVaultStore() {
     root.setProperty('--slow', theme.slow);
     root.setProperty('--dead', theme.dead);
     root.setProperty('--border', theme.border);
+    if (theme.tokens) {
+      for (const [token, value] of Object.entries(theme.tokens)) {
+        root.setProperty(token, value);
+      }
+    }
     const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.content = theme.bg;
@@ -474,6 +506,9 @@ export function useVaultStore() {
     }
     return list;
   }, [vaultState.custom]);
+
+  const allSitesRef = useRef<CatalogSite[]>(allSites);
+  allSitesRef.current = allSites;
 
   const setTransportMode = useCallback((mode: FetchTransportMode) => {
     setTransportModeState(mode);
@@ -661,6 +696,29 @@ export function useVaultStore() {
     }
   }, [dispatchServerPolicyCommands, syncSupervisorUi]);
 
+  const setSupervisorPacingFloor = useCallback(
+    (pacingFloorMs: number, reason?: string) => {
+      const sup = supervisorRef.current;
+      if (!sup) return;
+      const res = sup.setPacingFloorMs(pacingFloorMs, reason);
+      if (res.commands.length > 0) {
+        dispatchServerPolicyCommands(res.commands);
+      }
+      syncSupervisorUi();
+    },
+    [dispatchServerPolicyCommands, syncSupervisorUi]
+  );
+
+  const setSupervisorWorkerCount = useCallback(
+    (workerCount: number, reason?: string) => {
+      const sup = supervisorRef.current;
+      if (!sup) return;
+      sup.setWorkerCount(workerCount, reason);
+      syncSupervisorUi();
+    },
+    [syncSupervisorUi]
+  );
+
   const applySupervisorBaseline = useCallback(
     (baseline: {
       workerCount: number;
@@ -668,10 +726,15 @@ export function useVaultStore() {
       backoffCurve: number;
       retryBudget: number;
     }) => {
-      supervisorRef.current?.applyRecommendedBaseline(baseline);
+      const sup = supervisorRef.current;
+      if (!sup) return;
+      const cmds = sup.applyRecommendedBaseline(baseline);
+      if (cmds.length > 0) {
+        dispatchServerPolicyCommands(cmds);
+      }
       syncSupervisorUi();
     },
-    [syncSupervisorUi]
+    [dispatchServerPolicyCommands, syncSupervisorUi]
   );
 
   const replaySupervisorRun = useCallback((runId: string) => {
@@ -776,7 +839,7 @@ export function useVaultStore() {
         runKind: 'fetch',
         transport: transportModeRef.current,
         totalHosts: toFetch.length,
-        initialWorkerCount: 2,
+        initialWorkerCount: 3,
         manualCheckDomains: manualCheckDomainsRef.current,
       });
       syncSupervisorUi();
@@ -862,7 +925,7 @@ export function useVaultStore() {
       const runWorker = async (workerIdx: number) => {
         await waitWithAbort(workerIdx * 200);
         while (!controller.signal.aborted) {
-          const targetWorkers = sup.getTargetWorkerCount(2);
+          const targetWorkers = sup.getTargetWorkerCount(3);
           if (targetWorkers <= 0) break;
           if (workerIdx >= targetWorkers) {
             if (queue.length === 0) break;
@@ -1077,9 +1140,12 @@ export function useVaultStore() {
             };
             await waitWithAbort(Math.round(1200 * mult));
           } else if (queue.length > 0) {
-            const baseCooldown =
-              DEFAULT_WORKER_COOLDOWN_MIN_MS +
-              Math.floor(Math.random() * DEFAULT_WORKER_COOLDOWN_JITTER_MS);
+            const policyFloorMs = Math.max(
+              SUPERVISOR_CEILINGS.MIN_PACING_FLOOR_MS,
+              sup.getPolicy().pacingFloorMs
+            );
+            const jitterMs = Math.min(DEFAULT_WORKER_COOLDOWN_JITTER_MS, Math.round(policyFloorMs * 0.35));
+            const baseCooldown = policyFloorMs + Math.floor(Math.random() * Math.max(1, jitterMs));
             await waitWithAbort(Math.round(baseCooldown * mult));
           }
         }
@@ -1271,6 +1337,64 @@ export function useVaultStore() {
     [allSites]
   );
 
+  const importLatestDomainList = useCallback(async (): Promise<void> => {
+    if (latestListInFlightRef.current) return;
+    latestListInFlightRef.current = true;
+    setIsLoadingLatestList(true);
+    setIntelError('');
+    setIntelNote('Fetching the latest domain list…');
+
+    try {
+      const res = await fetch(LATEST_CATALOGUE_URL, { cache: 'no-cache' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const json: unknown = await res.json();
+      const { rows, domains } = parseLatestCataloguePayload(json);
+      if (rows.length === 0 || domains.length === 0) {
+        throw new Error('Latest list returned no domains');
+      }
+
+      const currentVault = vaultStateRef.current;
+      const { nextCustom, addedCount } = mergeLatestDomainsIntoCustom({
+        existingDomains: allSitesRef.current.map((s) => s.domain),
+        currentCustom: currentVault.custom,
+        incomingDomains: domains,
+        nowIso: new Date().toISOString(),
+      });
+
+      if (addedCount > 0) {
+        const nextVault: VaultState = {
+          ...currentVault,
+          custom: nextCustom,
+        };
+        try {
+          window.localStorage.setItem(STORAGE_KEY_VAULT, JSON.stringify(nextVault));
+        } catch (saveErr) {
+          const detail = saveErr instanceof Error && saveErr.message ? ` (${saveErr.message})` : '';
+          throw new Error(`Could not save the updated domain list${detail}.`);
+        }
+        vaultStateRef.current = nextVault;
+        setVaultState(nextVault);
+      }
+
+      setIntelError('');
+      setIntelNote(
+        `Imported ${addedCount} new domain(s) from ${domains.length} in the latest list.`
+      );
+    } catch (err) {
+      setIntelNote('');
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Could not load the latest domain list.';
+      setIntelError(message);
+    } finally {
+      latestListInFlightRef.current = false;
+      setIsLoadingLatestList(false);
+    }
+  }, []);
+
   const setIntelStatusFilter = useCallback((next: IntelStatusFilter) => {
     setIntelStatusFilterState(next);
     setSelectedIntelDomains([]);
@@ -1312,12 +1436,24 @@ export function useVaultStore() {
     setIntelNote(`Removed ${removedCount} domain${removedCount === 1 ? '' : 's'}.`);
   }, [selectedIntelDomains]);
 
-  const runIntelCheck = useCallback(async () => {
+  const runIntelCheck = useCallback(async (overrideTargets?: string[] | unknown) => {
     const allDomains = allSites.map((s) => s.domain);
+    const explicitTargets = Array.isArray(overrideTargets)
+      ? Array.from(
+          new Set(
+            overrideTargets
+              .filter((item): item is string => typeof item === 'string')
+              .map(normalizeDomain)
+              .filter(isPublicDomain)
+          )
+        )
+      : [];
     const targets =
-      selectedIntelDomains.length > 0
-        ? allDomains.filter((d) => selectedIntelDomains.includes(d))
-        : allDomains;
+      explicitTargets.length > 0
+        ? explicitTargets
+        : selectedIntelDomains.length > 0
+          ? allDomains.filter((d) => selectedIntelDomains.includes(d))
+          : allDomains;
 
     if (targets.length === 0) {
       setIntelError('No domains to check.');
@@ -1713,9 +1849,12 @@ export function useVaultStore() {
           } else if (!res.ok && res.errorCode === 'rate_limited' && queue.length > 0) {
             await waitWithAbort(Math.round(2000 * mult));
           } else if (queue.length > 0 && !res.cached) {
-            const baseCooldown =
-              BONUS_WORKER_COOLDOWN_MIN_MS +
-              Math.floor(Math.random() * BONUS_WORKER_COOLDOWN_JITTER_MS);
+            const policyFloorMs = Math.max(
+              SUPERVISOR_CEILINGS.MIN_PACING_FLOOR_MS,
+              sup.getPolicy().pacingFloorMs
+            );
+            const jitterMs = Math.min(BONUS_WORKER_COOLDOWN_JITTER_MS, Math.round(policyFloorMs * 0.35));
+            const baseCooldown = policyFloorMs + Math.floor(Math.random() * Math.max(1, jitterMs));
             await waitWithAbort(Math.round(baseCooldown * mult));
           }
         } catch (err) {
@@ -1787,6 +1926,7 @@ export function useVaultStore() {
     intelStatusFilter,
     setIntelStatusFilter,
     isIntelChecking,
+    isLoadingLatestList,
     intelProgressDone,
     intelProgressTotal,
     intelNote,
@@ -1843,6 +1983,7 @@ export function useVaultStore() {
     toggleAllIntelDomains,
     addSingleDomainIntel,
     addBulkDomainsIntel,
+    importLatestDomainList,
     removeSelectedIntelDomains,
     runIntelCheck,
     stopIntelCheck,
@@ -1852,6 +1993,8 @@ export function useVaultStore() {
     supervisorRuns,
     supervisorReplay,
     setSupervisorMode,
+    setSupervisorPacingFloor,
+    setSupervisorWorkerCount,
     toggleSupervisorKillSwitch,
     rollbackSupervisorPolicy,
     applySupervisorBaseline,

@@ -230,12 +230,21 @@ export interface SupervisorRingBuffer {
   runs: SupervisorRunRecord[];
 }
 
+export const DEFAULT_BASELINE_POLICY = {
+  workerCount: 3,
+  pacingFloorMs: 600,
+  backoffCurve: 2,
+  retryBudget: 2,
+} as const;
+
+export const PACING_FLOOR_PRESETS_MS = [600, 500, 450] as const;
+
 export function createDefaultHostOverride(basePolicy?: Partial<SupervisorPolicy>): HostPolicyOverride {
   return {
     cooldownMultiplier: 1,
-    pacingFloorMs: basePolicy?.pacingFloorMs ?? 350,
-    backoffCurve: basePolicy?.backoffCurve ?? 2,
-    retryBudget: basePolicy?.retryBudget ?? 2,
+    pacingFloorMs: basePolicy?.pacingFloorMs ?? DEFAULT_BASELINE_POLICY.pacingFloorMs,
+    backoffCurve: basePolicy?.backoffCurve ?? DEFAULT_BASELINE_POLICY.backoffCurve,
+    retryBudget: basePolicy?.retryBudget ?? DEFAULT_BASELINE_POLICY.retryBudget,
     suspendedForRun: false,
     quarantinedEndpoints: [],
   };
@@ -249,13 +258,13 @@ export function createDefaultPolicy(
     version: overrides?.version ?? 1,
     updatedAt: overrides?.updatedAt ?? nowMs,
     workerCount: clampNumber(
-      overrides?.workerCount ?? 2,
+      overrides?.workerCount ?? DEFAULT_BASELINE_POLICY.workerCount,
       SUPERVISOR_CEILINGS.MIN_WORKERS,
       SUPERVISOR_CEILINGS.MAX_WORKERS
     ),
-    baseCooldownMs: Math.max(150, Math.min(2500, Math.round(overrides?.baseCooldownMs ?? 450))),
+    baseCooldownMs: Math.max(150, Math.min(2500, Math.round(overrides?.baseCooldownMs ?? 600))),
     pacingFloorMs: clampNumber(
-      overrides?.pacingFloorMs ?? 350,
+      overrides?.pacingFloorMs ?? DEFAULT_BASELINE_POLICY.pacingFloorMs,
       SUPERVISOR_CEILINGS.MIN_PACING_FLOOR_MS,
       SUPERVISOR_CEILINGS.MAX_PACING_FLOOR_MS
     ),
@@ -265,7 +274,7 @@ export function createDefaultPolicy(
       SUPERVISOR_CEILINGS.MAX_SERVER_CONCURRENCY
     ),
     backoffCurve: clampNumber(
-      overrides?.backoffCurve ?? 2,
+      overrides?.backoffCurve ?? DEFAULT_BASELINE_POLICY.backoffCurve,
       SUPERVISOR_CEILINGS.MIN_BACKOFF_CURVE,
       SUPERVISOR_CEILINGS.MAX_BACKOFF_CURVE
     ),

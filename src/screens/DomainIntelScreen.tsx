@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Loader2, Search, Upload, X } from 'lucide-react';
+import { ArrowLeft, Download, Loader2, Search, Upload, X } from 'lucide-react';
 import { VaultStore } from '../hooks/useVaultStore';
 import { SiteStatus } from '../types';
 import {
@@ -199,7 +199,7 @@ export function DomainIntelScreen({ store, onBackToList }: DomainIntelScreenProp
         </div>
 
         {/* Action buttons */}
-        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <input
             ref={fileInputRef}
             type="file"
@@ -214,6 +214,20 @@ export function DomainIntelScreen({ store, onBackToList }: DomainIntelScreenProp
           >
             <Upload className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" />
             Import text file
+          </button>
+
+          <button
+            type="button"
+            disabled={store.isLoadingLatestList}
+            onClick={() => void store.importLatestDomainList()}
+            className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {store.isLoadingLatestList ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--cyan)]" aria-hidden="true" />
+            ) : (
+              <Download className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" />
+            )}
+            Add latest list
           </button>
 
           <button
@@ -262,8 +276,7 @@ export function DomainIntelScreen({ store, onBackToList }: DomainIntelScreenProp
         </div>
 
         <p className="mt-2.5 text-[11px] text-[var(--faint)]">
-          One domain per line. Blank lines are skipped. Check status tests every domain, or only
-          the ones you select.
+          Add one domain, paste a list, import a .txt file, or pull the latest list.
         </p>
 
         {store.intelError && (

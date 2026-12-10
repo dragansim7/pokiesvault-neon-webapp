@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Check,
   Gift,
   Home,
   Plus,
@@ -10,7 +11,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { ALL_THEMES } from '../data/themes';
+import { ALL_THEMES, getThemeById } from '../data/themes';
 import { Screen } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -29,11 +30,8 @@ interface AppDrawerProps {
 
 const SWATCH_CLASS_BY_THEME: Record<string, string> = {
   vault: 'swatch-vault',
-  emerald: 'swatch-emerald',
-  arctic: 'swatch-arctic',
-  ember: 'swatch-ember',
-  royal: 'swatch-royal',
-  amber: 'swatch-amber',
+  'obsidian-amber': 'swatch-obsidian-amber',
+  'midnight-fintech': 'swatch-midnight-fintech',
 };
 
 export function AppDrawer({
@@ -189,7 +187,8 @@ export function AppDrawer({
           </div>
           <div className="flex flex-col gap-1.5">
             {ALL_THEMES.map((theme) => {
-              const selected = theme.id === activeThemeId;
+              const resolvedActiveId = getThemeById(activeThemeId).id;
+              const selected = theme.id === resolvedActiveId;
               const swatchClass = SWATCH_CLASS_BY_THEME[theme.id] ?? 'swatch-vault';
               return (
                 <button
@@ -197,26 +196,36 @@ export function AppDrawer({
                   type="button"
                   onClick={() => onThemeSelect(theme.id)}
                   aria-pressed={selected}
-                  className={`flex min-h-[46px] w-full cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 text-left transition-colors ${
+                  className={`flex min-h-[50px] w-full cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 text-left transition-colors ${
                     selected
-                      ? 'border-[var(--cyan)] bg-[var(--panel2)]'
+                      ? 'border-[var(--border-selected)] bg-[var(--panel2)]'
                       : 'border-[var(--border)] bg-[var(--panel)] hover:bg-[var(--panel2)]'
                   }`}
                 >
                   <span
-                    className={`h-6 w-6 shrink-0 rounded-lg border border-white/15 ${swatchClass}`}
+                    className={`h-6 w-6 shrink-0 rounded-full border border-white/15 ${swatchClass}`}
                     aria-hidden="true"
                   />
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div
-                      className={`text-xs font-semibold ${
+                      className={`truncate text-xs font-semibold ${
                         selected ? 'text-[var(--cyan)]' : 'text-[var(--fg)]'
                       }`}
                     >
                       {theme.name}
                     </div>
-                    <div className="text-[11px] text-[var(--muted)]">{theme.hint}</div>
+                    <div className="truncate text-[11px] text-[var(--muted)]">{theme.hint}</div>
                   </div>
+                  <span
+                    aria-hidden="true"
+                    className={`vault-theme-check flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                      selected
+                        ? 'vault-theme-check-selected border-[var(--accent-primary)] bg-[var(--accent-primary)]'
+                        : 'border-[var(--border)] bg-transparent'
+                    }`}
+                  >
+                    {selected && <Check className="h-3 w-3 stroke-[3]" />}
+                  </span>
                 </button>
               );
             })}

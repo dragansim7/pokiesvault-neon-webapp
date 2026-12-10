@@ -27,7 +27,7 @@ export interface ServerHostRuntimePolicy {
 }
 
 export class ServerSupervisorPolicyStore {
-  private globalPacingFloorMs = 350;
+  private globalPacingFloorMs = 600;
   private globalBackoffCurve = 2;
   private globalRetryBudget = 2;
   private serverConcurrency = 2;
@@ -73,7 +73,7 @@ export class ServerSupervisorPolicyStore {
         SUPERVISOR_CEILINGS.MAX_PACING_FLOOR_MS
       );
     } else {
-      this.globalPacingFloorMs = 350;
+      this.globalPacingFloorMs = 600;
     }
     if (baseline?.backoffCurve !== undefined) {
       this.globalBackoffCurve = clampNumber(

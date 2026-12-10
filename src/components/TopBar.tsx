@@ -38,7 +38,7 @@ export function TopBar({
             type="button"
             onClick={onFetcherClick}
             aria-pressed={isFetcher}
-            className={`flex min-h-[44px] min-w-[44px] cursor-pointer flex-col items-center justify-center rounded-xl border px-3 py-1.5 transition-colors ${
+            className={`vault-topbar-btn flex min-h-[44px] min-w-[44px] cursor-pointer flex-col items-center justify-center rounded-xl border px-3 py-1.5 transition-colors ${
               isFetcher
                 ? 'border-[var(--cyan)] bg-[var(--ink)] text-[var(--cyan)]'
                 : 'border-[var(--violet)]/70 bg-[var(--ink)] text-[var(--fg)] hover:border-[var(--cyan)]'
@@ -52,7 +52,7 @@ export function TopBar({
             type="button"
             onClick={onMenuClick}
             aria-label="Open menu"
-            className="hidden min-h-[44px] min-w-[44px] cursor-pointer flex-col items-center justify-center rounded-xl border border-[var(--violet)]/70 bg-[var(--ink)] px-3 py-1.5 text-[var(--fg)] transition-colors hover:border-[var(--cyan)] sm:flex"
+            className="vault-topbar-btn hidden min-h-[44px] min-w-[44px] cursor-pointer flex-col items-center justify-center rounded-xl border border-[var(--violet)]/70 bg-[var(--ink)] px-3 py-1.5 text-[var(--fg)] transition-colors hover:border-[var(--cyan)] sm:flex"
           >
             <Menu className="h-4 w-4" aria-hidden="true" />
             <span className="mt-0.5 text-[9px] font-bold tracking-wider">MENU</span>
