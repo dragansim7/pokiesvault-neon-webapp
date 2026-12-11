@@ -1,12 +1,5 @@
-import { useMemo } from 'react';
-import {
-  ArrowUpDown,
-  Eye,
-  LayoutGrid,
-  Search,
-  Wallet,
-  X,
-} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Search, X } from 'lucide-react';
 import { VaultStore } from '../hooks/useVaultStore';
 import {
   AccountResult,
@@ -15,10 +8,22 @@ import {
   SITE_GROUP_LABELS,
   SiteGroup,
   SiteStatus,
-  SortMode,
-  ViewMode,
 } from '../types';
-import { filterAndSortSites } from '../utils/vaultLogic';
+import {
+  countDirectorySlotSites,
+  DEFAULT_FETCHER_FILTERS,
+  FETCHER_AMOUNT_KIND_LABELS,
+  FETCHER_FOCUS_LABELS,
+  FETCHER_FOCUS_ORDER,
+  FETCHER_SORT_LABELS,
+  FetcherAccountFilters,
+  FetcherAmountKind,
+  FetcherFocusSlot,
+  FetcherSort,
+  filterAndSortDirectorySites,
+  isFetcherFilterActive,
+} from '../utils/fetcherFilter';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import {
   HowAccountsWorkBanner,
   ResponsibleGamblingFooter,
@@ -40,8 +45,60 @@ const GROUP_ORDER: SiteGroup[] = [
   SiteGroup.LATEST,
 ];
 
+const INITIAL_VISIBLE_SITES = 60;
+const VISIBLE_SITES_STEP = 60;
+
+function focusSlotToBonusMode(slot: FetcherFocusSlot): BonusMode {
+  switch (slot) {
+    case FetcherFocusSlot.COMMISSION:
+      return BonusMode.COMMISSION;
+    case FetcherFocusSlot.SHARE:
+      return BonusMode.SHARE;
+    case FetcherFocusSlot.REFERRAL:
+      return BonusMode.REFERRAL;
+    case FetcherFocusSlot.NEW_MEMBER:
+      return BonusMode.NEW;
+    case FetcherFocusSlot.REBATE:
+      return BonusMode.REBATE;
+    default:
+      return BonusMode.NONE;
+  }
+}
+
+function getFocusedBonusText(
+  acc: AccountResultOk | undefined,
+  slot: FetcherFocusSlot
+): string | null {
+  if (!acc) return null;
+  const formatBox = (box?: {
+    name: string;
+    amountDisplay: string;
+    hasClaimAmount?: boolean;
+    inWindow?: boolean;
+  }) => {
+    if (!box || box.hasClaimAmount === false || box.inWindow === false) return null;
+    return `${box.name} · ${box.amountDisplay}`;
+  };
+  switch (slot) {
+    case FetcherFocusSlot.COMMISSION:
+      return formatBox(acc.commission);
+    case FetcherFocusSlot.SHARE:
+      return formatBox(acc.share);
+    case FetcherFocusSlot.REFERRAL:
+      return formatBox(acc.referral);
+    case FetcherFocusSlot.NEW_MEMBER:
+      return formatBox(acc.newMember);
+    case FetcherFocusSlot.REBATE:
+      return formatBox(acc.rebate);
+    default:
+      return null;
+  }
+}
+
 export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
   const { vaultState, allSites, searchQuery, siteStatuses, currentFetchRows } = store;
+  const [filters, setFilters] = useState<FetcherAccountFilters>(DEFAULT_FETCHER_FILTERS);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_SITES);
 
   const mineSet = useMemo(() => new Set(vaultState.mine), [vaultState.mine]);
   const activeMineCount = useMemo(
@@ -49,6 +106,7 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
     [allSites, mineSet]
   );
   const visitedSet = useMemo(() => new Set(vaultState.visited), [vaultState.visited]);
+
   const fetchMap = useMemo(() => {
     const map = new Map<string, AccountResult>();
     for (const row of currentFetchRows) {
@@ -57,110 +115,77 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
     return map;
   }, [currentFetchRows]);
 
-  const filteredSites = useMemo(
-    () =>
-      filterAndSortSites({
-        allSites,
-        searchQuery,
-        mine: mineSet,
-        visited: visitedSet,
-        mineOnly: vaultState.mineOnly,
-        notVisited: vaultState.notVisited,
-        sortMode: vaultState.sortMode,
-        fetchMap,
-      }),
-    [
-      allSites,
-      searchQuery,
-      mineSet,
-      visitedSet,
-      vaultState.mineOnly,
-      vaultState.notVisited,
-      vaultState.sortMode,
-      fetchMap,
-    ]
+  const slotCounts = useMemo(
+    () => countDirectorySlotSites(allSites, fetchMap),
+    [allSites, fetchMap]
   );
 
-  const isGroupedView =
-    vaultState.viewMode === ViewMode.GROUPS &&
-    searchQuery.trim() === '' &&
-    !vaultState.mineOnly &&
-    !vaultState.notVisited &&
-    vaultState.sortMode === SortMode.DEFAULT;
+  const filteredSites = useMemo(
+    () =>
+      filterAndSortDirectorySites({
+        sites: allSites,
+        fetchMap,
+        query: searchQuery,
+        filters,
+        mineSet,
+        mineOnly: vaultState.mineOnly,
+      }),
+    [allSites, fetchMap, searchQuery, filters, mineSet, vaultState.mineOnly]
+  );
+
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_SITES);
+  }, [searchQuery, filters, vaultState.mineOnly]);
+
+  const hasActiveFilters =
+    isFetcherFilterActive(filters, searchQuery) || vaultState.mineOnly;
+
+  const isGroupedView = !hasActiveFilters;
+
+  const visibleSites = useMemo(
+    () => filteredSites.slice(0, visibleLimit),
+    [filteredSites, visibleLimit]
+  );
+  const remainingCount = Math.max(0, filteredSites.length - visibleSites.length);
 
   const visitedCount = useMemo(
     () => filteredSites.filter((s) => visitedSet.has(s.domain)).length,
     [filteredSites, visitedSet]
   );
 
-  const viewModeLabel =
-    vaultState.viewMode === ViewMode.GROUPS
-      ? 'View: Groups'
-      : vaultState.viewMode === ViewMode.ONE
-        ? 'View: One'
-        : 'View: Two';
+  const activeBonusMode = focusSlotToBonusMode(filters.focusSlot);
 
-  const getBonusText = (acc?: AccountResultOk): string | null => {
-    if (!acc) return null;
-    const formatBox = (box?: { name: string; amountDisplay: string; hasClaimAmount?: boolean; inWindow?: boolean }) => {
-      if (!box || box.hasClaimAmount === false || box.inWindow === false) return null;
-      return `${box.name} · ${box.amountDisplay}`;
-    };
-    switch (vaultState.bonusMode) {
-      case BonusMode.NEW:
-        return formatBox(acc.newMember);
-      case BonusMode.SHARE:
-        return formatBox(acc.share);
-      case BonusMode.COMMISSION:
-        return formatBox(acc.commission);
-      case BonusMode.REFERRAL:
-        return formatBox(acc.referral);
-      case BonusMode.REBATE:
-        return formatBox(acc.rebate);
-      default:
-        return null;
+  const resetAllFilters = () => {
+    store.setSearchQuery('');
+    setFilters(DEFAULT_FETCHER_FILTERS);
+    if (vaultState.mineOnly) {
+      store.toggleMineOnly();
     }
   };
+
+  const filterSummary = hasActiveFilters
+    ? `${FETCHER_FOCUS_LABELS[filters.focusSlot]} · ${FETCHER_SORT_LABELS[filters.sort]} · ${filteredSites.length} shown`
+    : `${allSites.length} sites · ${activeMineCount} accounts`;
 
   return (
     <div className="mx-auto w-full max-w-5xl px-4 pb-8 pt-4">
       <h1 className="sr-only">Pokies Vault Casino Directory</h1>
-      {/* Toolbar */}
-      <section aria-label="Directory controls" className="vault-surface rounded-2xl p-3">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <ToolbarButton
-            active={vaultState.notVisited}
-            onClick={store.toggleNotVisited}
-            icon={<Eye className="h-3.5 w-3.5" aria-hidden="true" />}
-            label={vaultState.notVisited ? 'Not visited: On' : 'Not visited: Off'}
-          />
-          <ToolbarButton
-            active={false}
-            onClick={store.cycleViewMode}
-            icon={<LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />}
-            label={viewModeLabel}
-          />
-          <ToolbarButton
-            active={vaultState.wallets}
-            onClick={store.toggleWallets}
-            icon={<Wallet className="h-3.5 w-3.5" aria-hidden="true" />}
-            label={vaultState.wallets ? 'Wallets: On' : 'Wallets: Off'}
-          />
-          <ToolbarButton
-            active={vaultState.sortMode !== SortMode.DEFAULT || vaultState.mineOnly}
-            onClick={() => store.setIsSortFilterOpen(true)}
-            icon={<ArrowUpDown className="h-3.5 w-3.5" aria-hidden="true" />}
-            label="Sort / filter"
-          />
-        </div>
 
-        <div className="relative mt-2.5">
+      {/* Filter & Sort Panel (Unified with Fetcher / Bonus Finder) */}
+      <CollapsibleCard
+        ariaLabel="Filter and sort directory"
+        title="Filter & sort accounts"
+        summary={filterSummary}
+        defaultOpen
+        bodyClassName="px-4 py-3.5"
+      >
+        <div className="relative">
           <Search
             className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted)]"
             aria-hidden="true"
           />
           <label htmlFor="directory-search" className="sr-only">
-            Search casinos or domains
+            Search domains or bonus titles
           </label>
           <input
             id="directory-search"
@@ -168,7 +193,7 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
             inputMode="search"
             value={searchQuery}
             onChange={(e) => store.setSearchQuery(e.target.value)}
-            placeholder="Search casinos or domains"
+            placeholder="Search domains or bonus titles"
             className="vault-input min-h-[44px] w-full rounded-xl py-2.5 pl-10 pr-11 text-sm"
           />
           {searchQuery && (
@@ -183,25 +208,136 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
           )}
         </div>
 
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 px-1 text-xs">
-          <span className="text-[var(--muted)]">
-            Sites <strong className="font-bold text-[var(--fg)]">{filteredSites.length}</strong>
-          </span>
-          <span className="text-[var(--muted)]">
-            Visited <strong className="font-bold text-[var(--fg)]">{visitedCount}</strong>
-          </span>
-          <span className="text-[var(--muted)]">
-            My accounts{' '}
-            <strong className="font-bold text-[var(--cyan)]">{activeMineCount}</strong>
-          </span>
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div>
+            <label
+              htmlFor="directory-focus-slot"
+              className="block text-xs font-semibold text-[var(--muted)]"
+            >
+              Focus slot
+            </label>
+            <select
+              id="directory-focus-slot"
+              value={filters.focusSlot}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  focusSlot: e.target.value as FetcherFocusSlot,
+                }))
+              }
+              className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+            >
+              {FETCHER_FOCUS_ORDER.map((slot) => (
+                <option key={slot} value={slot}>
+                  {FETCHER_FOCUS_LABELS[slot]} ({slotCounts[slot]})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="directory-sort"
+              className="block text-xs font-semibold text-[var(--muted)]"
+            >
+              Sort
+            </label>
+            <select
+              id="directory-sort"
+              value={filters.sort}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  sort: e.target.value as FetcherSort,
+                }))
+              }
+              className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+            >
+              {Object.values(FetcherSort).map((s) => (
+                <option key={s} value={s}>
+                  {FETCHER_SORT_LABELS[s]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="directory-amount-kind"
+              className="block text-xs font-semibold text-[var(--muted)]"
+            >
+              Amount type
+            </label>
+            <select
+              id="directory-amount-kind"
+              value={filters.kind}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  kind: e.target.value as FetcherAmountKind,
+                }))
+              }
+              className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+            >
+              {Object.values(FetcherAmountKind).map((k) => (
+                <option key={k} value={k}>
+                  {FETCHER_AMOUNT_KIND_LABELS[k]}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
-      </section>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="text-[var(--muted)]">
+              Sites{' '}
+              <strong className="font-mono-code font-bold text-[var(--fg)] tabular-nums">
+                {filteredSites.length}
+              </strong>
+            </span>
+            <span className="text-[var(--muted)]">
+              Visited{' '}
+              <strong className="font-mono-code font-bold text-[var(--fg)] tabular-nums">
+                {visitedCount}
+              </strong>
+            </span>
+            <span className="text-[var(--muted)]">
+              My accounts{' '}
+              <strong className="font-mono-code font-bold text-[var(--cyan)] tabular-nums">
+                {activeMineCount}
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {vaultState.mineOnly && (
+              <button
+                type="button"
+                onClick={store.toggleMineOnly}
+                className="cursor-pointer rounded-lg border border-[var(--cyan)]/45 bg-[var(--cyan)]/10 px-2 py-0.5 text-[11px] font-semibold text-[var(--cyan)] hover:bg-[var(--cyan)]/20"
+              >
+                My accounts only ×
+              </button>
+            )}
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="cursor-pointer text-[11px] font-semibold text-[var(--cyan)] hover:underline"
+              >
+                Reset filters
+              </button>
+            )}
+          </div>
+        </div>
+      </CollapsibleCard>
 
       <div className="mt-4">
         <HowAccountsWorkBanner />
       </div>
 
-      {/* Main list / groups / two-column grid */}
+      {/* Main list / groups */}
       <div className="mt-5">
         {allSites.length === 0 ? (
           <div className="vault-surface rounded-2xl px-4 py-12 text-center">
@@ -218,14 +354,24 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
             </button>
           </div>
         ) : filteredSites.length === 0 ? (
-          <div className="vault-surface rounded-2xl py-12 text-center text-sm text-[var(--muted)]">
-            No matching sites found.
+          <div className="vault-surface rounded-2xl px-4 py-10 text-center">
+            <p className="text-xs text-[var(--muted)]">
+              No sites match the current search or filters.
+            </p>
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="mt-3 inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-[var(--cyan)]/50 bg-[var(--cyan)]/15 px-4 py-2 text-xs font-semibold text-[var(--cyan)] hover:bg-[var(--cyan)]/25"
+            >
+              Reset filters
+            </button>
           </div>
         ) : isGroupedView ? (
           <div className="flex flex-col gap-6">
             {GROUP_ORDER.map((group) => {
-              const groupSites = filteredSites.filter((s) => s.group === group);
+              const groupSites = visibleSites.filter((s) => s.group === group);
               if (groupSites.length === 0) return null;
+              const totalInGroup = filteredSites.filter((s) => s.group === group).length;
               return (
                 <section
                   key={group}
@@ -233,7 +379,7 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
                 >
                   <div className="mb-3 flex items-center justify-between px-1">
                     <h2 className="text-xs font-extrabold tracking-widest text-[var(--cyan)] uppercase">
-                      {SITE_GROUP_LABELS[group]} · {groupSites.length}
+                      {SITE_GROUP_LABELS[group]} · {totalInGroup}
                     </h2>
                   </div>
                   <div className="flex flex-col gap-2.5">
@@ -248,12 +394,12 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
                           status={siteStatuses[site.domain] ?? SiteStatus.UNKNOWN}
                           isBookmarked={mineSet.has(site.domain)}
                           isVisited={visitedSet.has(site.domain)}
-                          showWallets={vaultState.wallets}
-                          bonusMode={vaultState.bonusMode}
+                          showWallets={Boolean(acc && acc.hasData)}
+                          bonusMode={activeBonusMode}
                           account={acc}
-                          bonusText={getBonusText(acc)}
-                          onVisit={() => store.markVisited(site.domain)}
-                          onBookmarkToggle={() => store.toggleMine(site.domain)}
+                          bonusText={getFocusedBonusText(acc, filters.focusSlot)}
+                          onVisit={store.markVisited}
+                          onBookmarkToggle={store.toggleMine}
                         />
                       );
                     })}
@@ -262,9 +408,9 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
               );
             })}
           </div>
-        ) : vaultState.viewMode === ViewMode.TWO ? (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {filteredSites.map((site, idx) => {
+        ) : (
+          <div className="flex flex-col gap-2.5">
+            {visibleSites.map((site, idx) => {
               const rawRes = fetchMap.get(site.domain);
               const acc = rawRes && rawRes.ok ? rawRes : undefined;
               return (
@@ -275,38 +421,34 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
                   status={siteStatuses[site.domain] ?? SiteStatus.UNKNOWN}
                   isBookmarked={mineSet.has(site.domain)}
                   isVisited={visitedSet.has(site.domain)}
-                  showWallets={vaultState.wallets}
-                  bonusMode={vaultState.bonusMode}
+                  showWallets={Boolean(acc && acc.hasData)}
+                  bonusMode={activeBonusMode}
                   account={acc}
-                  bonusText={getBonusText(acc)}
-                  onVisit={() => store.markVisited(site.domain)}
-                  onBookmarkToggle={() => store.toggleMine(site.domain)}
+                  bonusText={getFocusedBonusText(acc, filters.focusSlot)}
+                  onVisit={store.markVisited}
+                  onBookmarkToggle={store.toggleMine}
                 />
               );
             })}
           </div>
-        ) : (
-          <div className="flex flex-col gap-2.5">
-            {filteredSites.map((site, idx) => {
-              const rawRes = fetchMap.get(site.domain);
-              const acc = rawRes && rawRes.ok ? rawRes : undefined;
-              return (
-                <SiteCard
-                  key={site.domain}
-                  index={idx + 1}
-                  site={site}
-                  status={siteStatuses[site.domain] ?? SiteStatus.UNKNOWN}
-                  isBookmarked={mineSet.has(site.domain)}
-                  isVisited={visitedSet.has(site.domain)}
-                  showWallets={vaultState.wallets}
-                  bonusMode={vaultState.bonusMode}
-                  account={acc}
-                  bonusText={getBonusText(acc)}
-                  onVisit={() => store.markVisited(site.domain)}
-                  onBookmarkToggle={() => store.toggleMine(site.domain)}
-                />
-              );
-            })}
+        )}
+
+        {remainingCount > 0 && (
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((prev) => prev + VISIBLE_SITES_STEP)}
+              className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/60"
+            >
+              Show {Math.min(VISIBLE_SITES_STEP, remainingCount)} more ({remainingCount} remaining)
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit(filteredSites.length)}
+              className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel)] px-4 py-2 text-xs font-semibold text-[var(--muted)] hover:border-[var(--cyan)]/50 hover:text-[var(--fg)]"
+            >
+              Show all ({filteredSites.length})
+            </button>
           </div>
         )}
       </div>
@@ -314,33 +456,5 @@ export function DirectoryScreen({ store, onOpenIntel }: DirectoryScreenProps) {
       <StorySection />
       <ResponsibleGamblingFooter savedCount={vaultState.mine.length} />
     </div>
-  );
-}
-
-function ToolbarButton({
-  active,
-  onClick,
-  icon,
-  label,
-}: {
-  active: boolean;
-  onClick: () => void;
-  icon: React.ReactNode;
-  label: string;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={active}
-      className={`flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-colors ${
-        active
-          ? 'border-[var(--cyan)] bg-[var(--cyan)]/15 text-[var(--cyan)]'
-          : 'border-[var(--border)] bg-[var(--panel2)] text-[var(--fg)] hover:border-[var(--cyan)]/50'
-      }`}
-    >
-      <span className={active ? 'text-[var(--cyan)]' : 'text-[var(--muted)]'}>{icon}</span>
-      <span className="truncate">{label}</span>
-    </button>
   );
 }

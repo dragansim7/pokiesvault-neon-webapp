@@ -8,6 +8,7 @@ import {
   IntelStatusFilter,
   resolveIntelStatus,
 } from '../utils/domainState';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import {
   ResponsibleGamblingFooter,
   statusColorClass,
@@ -83,6 +84,10 @@ export function DomainIntelScreen({ store, onBackToList }: DomainIntelScreenProp
     e.target.value = '';
   };
 
+  const controlsSummary = `${counts.total} domains · ${store.selectedIntelDomains.length} selected${
+    store.isIntelChecking ? ` · ${store.intelProgressDone}/${store.intelProgressTotal}` : ''
+  }`;
+
   return (
     <div className="mx-auto w-full max-w-5xl px-4 pb-8 pt-4">
       <button
@@ -141,155 +146,163 @@ export function DomainIntelScreen({ store, onBackToList }: DomainIntelScreenProp
         />
       </div>
 
-      {/* Fetch Supervisor Collapsible Panel */}
+      {/* Fetch Supervisor Collapsible Panel (Networking above controls, collapsed by default) */}
       <div className="mt-4">
         <SupervisorPanel store={store} contextLabel="Intel" />
       </div>
 
-      {/* Control Box */}
-      <section className="vault-surface mt-4 rounded-2xl p-4">
-        <form onSubmit={handleAdd} className="flex gap-2">
-          <label htmlFor="intel-add-domain" className="sr-only">
-            Add domain URL
-          </label>
-          <input
-            id="intel-add-domain"
-            type="text"
-            value={addInput}
-            onChange={(e) => setAddInput(e.target.value)}
-            placeholder="yeah96.com or https://yeah96.com"
-            className="vault-input flex-1 rounded-xl px-3.5 py-2.5 text-sm"
-          />
-          <button
-            type="submit"
-            disabled={!addInput.trim()}
-            className="vault-gradient-bg cursor-pointer rounded-xl px-5 py-2.5 text-sm font-bold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            Add
-          </button>
-        </form>
+      {/* Unified Collapsible Control Box */}
+      <div className="mt-4">
+        <CollapsibleCard
+          ariaLabel="Domain list controls"
+          title="Domain controls"
+          summary={controlsSummary}
+          defaultOpen
+          bodyClassName="px-4 py-3.5"
+        >
+          <form onSubmit={handleAdd} className="flex gap-2">
+            <label htmlFor="intel-add-domain" className="sr-only">
+              Add domain URL
+            </label>
+            <input
+              id="intel-add-domain"
+              type="text"
+              value={addInput}
+              onChange={(e) => setAddInput(e.target.value)}
+              placeholder="yeah96.com or https://yeah96.com"
+              className="vault-input flex-1 rounded-xl px-3.5 py-2.5 text-sm"
+            />
+            <button
+              type="submit"
+              disabled={!addInput.trim()}
+              className="vault-gradient-bg cursor-pointer rounded-xl px-5 py-2.5 text-sm font-bold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              Add
+            </button>
+          </form>
 
-        {/* Filter input */}
-        <div className="relative mt-3">
-          <Search
-            className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted)]"
-            aria-hidden="true"
-          />
-          <label htmlFor="intel-filter" className="sr-only">
-            Find a domain
-          </label>
-          <input
-            id="intel-filter"
-            type="text"
-            value={store.intelFilter}
-            onChange={(e) => store.setIntelFilter(e.target.value)}
-            placeholder="Find a domain"
-            className="vault-input w-full rounded-xl py-2.5 pl-10 pr-9 text-sm"
-          />
-          {store.intelFilter && (
+          {/* Filter input */}
+          <div className="relative mt-3">
+            <Search
+              className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted)]"
+              aria-hidden="true"
+            />
+            <label htmlFor="intel-filter" className="sr-only">
+              Find a domain
+            </label>
+            <input
+              id="intel-filter"
+              type="text"
+              value={store.intelFilter}
+              onChange={(e) => store.setIntelFilter(e.target.value)}
+              placeholder="Find a domain"
+              className="vault-input w-full rounded-xl py-2.5 pl-10 pr-9 text-sm"
+            />
+            {store.intelFilter && (
+              <button
+                type="button"
+                onClick={() => store.setIntelFilter('')}
+                aria-label="Clear domain filter"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer rounded-md p-1 text-[var(--muted)] hover:text-[var(--fg)]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          {/* Action buttons */}
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".txt,.csv,text/plain,text/csv"
+              onChange={handleFileChange}
+              className="hidden"
+            />
             <button
               type="button"
-              onClick={() => store.setIntelFilter('')}
-              aria-label="Clear domain filter"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer rounded-md p-1 text-[var(--muted)] hover:text-[var(--fg)]"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50"
             >
-              <X className="h-4 w-4" aria-hidden="true" />
+              <Upload className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" />
+              Import text file
             </button>
-          )}
-        </div>
 
-        {/* Action buttons */}
-        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".txt,.csv,text/plain,text/csv"
-            onChange={handleFileChange}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50"
-          >
-            <Upload className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" />
-            Import text file
-          </button>
+            <button
+              type="button"
+              disabled={store.isLoadingLatestList}
+              onClick={() => void store.importLatestDomainList()}
+              className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              {store.isLoadingLatestList ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--cyan)]" aria-hidden="true" />
+              ) : (
+                <Download className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" />
+              )}
+              Add latest list
+            </button>
 
-          <button
-            type="button"
-            disabled={store.isLoadingLatestList}
-            onClick={() => void store.importLatestDomainList()}
-            className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-55"
-          >
-            {store.isLoadingLatestList ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--cyan)]" aria-hidden="true" />
-            ) : (
-              <Download className="h-3.5 w-3.5 text-[var(--cyan)]" aria-hidden="true" />
-            )}
-            Add latest list
-          </button>
+            <button
+              type="button"
+              disabled={store.isIntelChecking || allDomains.length === 0}
+              onClick={store.runIntelCheck}
+              className="vault-gradient-bg flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              {store.isIntelChecking ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>
+                    {store.intelProgressDone}/{store.intelProgressTotal}
+                  </span>
+                </>
+              ) : store.selectedIntelDomains.length > 0 ? (
+                `Check ${store.selectedIntelDomains.length}`
+              ) : (
+                'Check status'
+              )}
+            </button>
 
-          <button
-            type="button"
-            disabled={store.isIntelChecking || allDomains.length === 0}
-            onClick={store.runIntelCheck}
-            className="vault-gradient-bg flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-55"
-          >
             {store.isIntelChecking ? (
-              <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                <span>
-                  {store.intelProgressDone}/{store.intelProgressTotal}
-                </span>
-              </>
-            ) : store.selectedIntelDomains.length > 0 ? (
-              `Check ${store.selectedIntelDomains.length}`
+              <button
+                type="button"
+                onClick={store.stopIntelCheck}
+                className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--dead)]"
+              >
+                Stop
+              </button>
             ) : (
-              'Check status'
+              <button
+                type="button"
+                disabled={store.selectedIntelDomains.length === 0}
+                onClick={store.removeSelectedIntelDomains}
+                className={`min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
+                  store.selectedIntelDomains.length > 0 ? 'text-[var(--dead)]' : 'text-[var(--muted)]'
+                }`}
+              >
+                Remove
+                {store.selectedIntelDomains.length > 0
+                  ? ` (${store.selectedIntelDomains.length})`
+                  : ''}
+              </button>
             )}
-          </button>
+          </div>
 
-          {store.isIntelChecking ? (
-            <button
-              type="button"
-              onClick={store.stopIntelCheck}
-              className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--dead)]"
-            >
-              Stop
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={store.selectedIntelDomains.length === 0}
-              onClick={store.removeSelectedIntelDomains}
-              className={`min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
-                store.selectedIntelDomains.length > 0 ? 'text-[var(--dead)]' : 'text-[var(--muted)]'
-              }`}
-            >
-              Remove
-              {store.selectedIntelDomains.length > 0
-                ? ` (${store.selectedIntelDomains.length})`
-                : ''}
-            </button>
+          <p className="mt-2.5 text-[11px] text-[var(--faint)]">
+            Add one domain, paste a list, import a .txt file, or pull the latest list.
+          </p>
+
+          {store.intelError && (
+            <p role="alert" className="mt-2 text-xs text-[var(--dead)]">
+              {store.intelError}
+            </p>
           )}
-        </div>
-
-        <p className="mt-2.5 text-[11px] text-[var(--faint)]">
-          Add one domain, paste a list, import a .txt file, or pull the latest list.
-        </p>
-
-        {store.intelError && (
-          <p role="alert" className="mt-2 text-xs text-[var(--dead)]">
-            {store.intelError}
-          </p>
-        )}
-        {store.intelNote && (
-          <p role="status" aria-live="polite" className="mt-2 text-xs text-[var(--cyan)]">
-            {store.intelNote}
-          </p>
-        )}
-      </section>
+          {store.intelNote && (
+            <p role="status" aria-live="polite" className="mt-2 text-xs text-[var(--cyan)]">
+              {store.intelNote}
+            </p>
+          )}
+        </CollapsibleCard>
+      </div>
 
       {/* Select all */}
       {shownDomains.length > 0 && (

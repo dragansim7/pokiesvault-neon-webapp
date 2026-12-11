@@ -41,6 +41,7 @@ import {
   ServerSupervisorAdvisor,
   ServerSupervisorPolicyStore,
 } from './src/server/supervisorAdvisor';
+import { FaviconCacheStore } from './src/server/faviconCache';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -73,9 +74,22 @@ class BonusLoadError extends Error {
   }
 }
 
+const MAX_HOST_MAP_ENTRIES = 2000;
 const merchantCache = new Map<string, ResolvedMerchant>();
 const cookieJar = new Map<string, Map<string, string>>();
 const hostLastRequestTs = new Map<string, number>();
+const faviconCache = new FaviconCacheStore(path.resolve(__dirname, '.cache', 'favicons'));
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries = MAX_HOST_MAP_ENTRIES): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 const serverSupervisorPolicy = new ServerSupervisorPolicyStore();
 const serverSupervisorAdvisor = new ServerSupervisorAdvisor();
 const statusesCache = new TtlCache<Record<string, SiteStatus>>({
@@ -149,7 +163,7 @@ function saveResponseCookies(host: string, res: Response): void {
   let bag = cookieJar.get(key);
   if (!bag) {
     bag = new Map<string, string>();
-    cookieJar.set(key, bag);
+    setBoundedMap(cookieJar, key, bag);
   }
   for (const raw of rawList) {
     const first = raw.split(';')[0];
@@ -181,7 +195,7 @@ async function paceHost(host: string, minGapMs?: number): Promise<void> {
     const jitter = 50 + Math.floor(Math.random() * 70);
     await new Promise((r) => setTimeout(r, effectiveGapMs - elapsed + jitter));
   }
-  hostLastRequestTs.set(key, Date.now());
+  setBoundedMap(hostLastRequestTs, key, Date.now());
 }
 
 function documentHeaders(host: string): Record<string, string> {
@@ -459,7 +473,7 @@ async function resolveMerchantEndpoint(domain: string): Promise<ResolvedMerchant
   }
 
   if (resolved.supported && resolved.merchantId) {
-    merchantCache.set(domain, resolved);
+    setBoundedMap(merchantCache, domain, resolved);
   }
   return resolved;
 }
@@ -543,6 +557,27 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, merchantCacheCount: merchantCache.size });
   });
 
+  app.get('/api/favicon', async (req, res) => {
+    const rawDomain = typeof req.query.domain === 'string' ? req.query.domain : '';
+    const entry = await faviconCache.getOrFetch(rawDomain, {
+      userAgent: USER_AGENT,
+      assertSafePublicHost,
+    });
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
+    if (!entry) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(400).end();
+    }
+    if (!entry.found || entry.data.length === 0) {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      return res.status(404).end();
+    }
+    res.setHeader('Content-Type', entry.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+    return res.status(200).send(entry.data);
+  });
+
   app.get('/api/egress-ip', async (req, res) => {
     const force = req.query.refresh === '1' || req.query.refresh === 'true';
     if (!force) {
@@ -572,6 +607,7 @@ async function startServer(): Promise<void> {
   app.post('/api/cache/clear', (_req, res) => {
     merchantCache.clear();
     cookieJar.clear();
+    hostLastRequestTs.clear();
     publicBonusCache.clear();
     statusesCache.clear();
     egressIpCache.clear();

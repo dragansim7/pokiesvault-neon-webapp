@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   Bookmark,
   ChevronDown,
@@ -9,14 +9,11 @@ import {
 } from 'lucide-react';
 import {
   AccountResultOk,
-  BONUS_MODE_LABELS,
   BonusMode,
   BonusView,
   CatalogSite,
   SITE_STATUS_LABELS,
   SiteStatus,
-  SORT_MODE_LABELS,
-  SortMode,
 } from '../types';
 import {
   domainInitials,
@@ -26,25 +23,68 @@ import {
   formatMultiplier,
 } from '../utils/vaultLogic';
 
-export function SiteAvatar({ domain, compact = false }: { domain: string; compact?: boolean }) {
-  const palette = [
-    'bg-[var(--cyan)]/20 text-[var(--cyan)]',
-    'bg-[var(--violet)]/20 text-[var(--violet)]',
-    'bg-[var(--pink)]/20 text-[var(--pink)]',
-    'bg-[var(--live)]/20 text-[var(--live)]',
-  ];
-  const idx = (domain.charCodeAt(0) || 0) % palette.length;
+const failedFaviconDomains = new Set<string>();
+const loadedFaviconDomains = new Set<string>();
+
+const AVATAR_PALETTE = [
+  'bg-[var(--cyan)]/20 text-[var(--cyan)]',
+  'bg-[var(--violet)]/20 text-[var(--violet)]',
+  'bg-[var(--pink)]/20 text-[var(--pink)]',
+  'bg-[var(--live)]/20 text-[var(--live)]',
+];
+
+export const SiteAvatar = memo(function SiteAvatar({
+  domain,
+  compact = false,
+}: {
+  domain: string;
+  compact?: boolean;
+}) {
+  const key = domain.trim().toLowerCase();
+  const [failed, setFailed] = useState(() => failedFaviconDomains.has(key));
+  const [loaded, setLoaded] = useState(() => loadedFaviconDomains.has(key));
+
+  useEffect(() => {
+    setFailed(failedFaviconDomains.has(key));
+    setLoaded(loadedFaviconDomains.has(key));
+  }, [key]);
+
+  const idx = (key.charCodeAt(0) || 0) % AVATAR_PALETTE.length;
+  const sizeClass = compact ? 'h-8 w-8 text-xs' : 'h-9 w-9 text-[13px]';
+  const showImage = Boolean(key) && !failed;
+
   return (
     <div
-      className={`flex shrink-0 items-center justify-center rounded-lg font-bold ${palette[idx]} ${
-        compact ? 'h-8 w-8 text-xs' : 'h-9 w-9 text-[13px]'
-      }`}
+      className={`relative flex shrink-0 items-center justify-center overflow-hidden rounded-lg font-bold ${
+        loaded && showImage
+          ? 'border border-[var(--border)] bg-[var(--panel2)]'
+          : AVATAR_PALETTE[idx]
+      } ${sizeClass}`}
       aria-hidden="true"
     >
-      {domainInitials(domain)}
+      {(!loaded || !showImage) && <span>{domainInitials(domain)}</span>}
+      {showImage && (
+        <img
+          src={`/api/favicon?domain=${encodeURIComponent(key)}`}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onLoad={() => {
+            loadedFaviconDomains.add(key);
+            setLoaded(true);
+          }}
+          onError={() => {
+            failedFaviconDomains.add(key);
+            setFailed(true);
+          }}
+          className={`absolute inset-0 h-full w-full object-contain p-1 transition-opacity duration-150 ${
+            loaded ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      )}
     </div>
   );
-}
+});
 
 export function statusColorClass(status: SiteStatus): string {
   switch (status) {
@@ -90,8 +130,8 @@ interface SiteCardProps {
   bonusMode?: BonusMode;
   account?: AccountResultOk;
   bonusText: string | null;
-  onVisit: () => void;
-  onBookmarkToggle: () => void;
+  onVisit: (domain: string) => void;
+  onBookmarkToggle: (domain: string) => void;
 }
 
 function hasAccountUnclaimed(account?: AccountResultOk): boolean {
@@ -102,7 +142,7 @@ function hasAccountUnclaimed(account?: AccountResultOk): boolean {
   );
 }
 
-export function SiteCard({
+export const SiteCard = memo(function SiteCard({
   index,
   site,
   status,
@@ -141,7 +181,7 @@ export function SiteCard({
               href={`https://${site.domain}/`}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={onVisit}
+              onClick={() => onVisit(site.domain)}
               className="truncate text-[15px] font-semibold text-[var(--fg)] hover:text-[var(--cyan)]"
             >
               {site.domain}
@@ -180,7 +220,7 @@ export function SiteCard({
           )}
           <button
             type="button"
-            onClick={onBookmarkToggle}
+            onClick={() => onBookmarkToggle(site.domain)}
             aria-label={
               isBookmarked
                 ? `Remove bookmark for ${site.domain}`
@@ -210,7 +250,7 @@ export function SiteCard({
       )}
     </article>
   );
-}
+});
 
 function AccountBonusStrip({
   account,
@@ -657,147 +697,6 @@ export function AddDomainModal({
   );
 }
 
-export function SortFilterModal({
-  isOpen,
-  currentSort,
-  currentBonus,
-  mineOnly,
-  onSortSelected,
-  onBonusSelected,
-  onMineOnlyToggled,
-  onDismiss,
-}: {
-  isOpen: boolean;
-  currentSort: SortMode;
-  currentBonus: BonusMode;
-  mineOnly: boolean;
-  onSortSelected: (mode: SortMode) => void;
-  onBonusSelected: (mode: BonusMode) => void;
-  onMineOnlyToggled: () => void;
-  onDismiss: () => void;
-}) {
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onDismiss();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onDismiss]);
-
-  if (!isOpen) return null;
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="sort-filter-title"
-    >
-      <button
-        type="button"
-        aria-label="Close sort and filter backdrop"
-        onClick={onDismiss}
-        className="fixed inset-0 cursor-default bg-transparent"
-      />
-      <div className="relative z-10 max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--panel)] p-5 shadow-2xl">
-        <div className="flex items-center justify-between">
-          <h2 id="sort-filter-title" className="text-lg font-bold text-[var(--fg)]">
-            Sort and filter
-          </h2>
-          <button
-            type="button"
-            onClick={onDismiss}
-            aria-label="Close sort and filter dialog"
-            className="flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-lg text-[var(--muted)] hover:bg-[var(--panel2)] hover:text-[var(--fg)]"
-          >
-            <X className="h-5 w-5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <fieldset className="mt-4">
-          <legend className="text-xs font-bold tracking-wide text-[var(--cyan)]">Sort order</legend>
-          <div className="mt-2 flex flex-col gap-1.5">
-            {Object.values(SortMode).map((mode) => {
-              const selected = currentSort === mode;
-              return (
-                <label
-                  key={mode}
-                  className={`flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2 text-sm ${
-                    selected
-                      ? 'border-[var(--cyan)] bg-[var(--cyan)]/10 text-[var(--cyan)]'
-                      : 'border-[var(--border)] bg-[var(--panel2)] text-[var(--fg)]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="sortMode"
-                    checked={selected}
-                    onChange={() => onSortSelected(mode)}
-                    className="h-4 w-4 accent-[var(--cyan)]"
-                  />
-                  <span>{SORT_MODE_LABELS[mode]}</span>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
-
-        <fieldset className="mt-5">
-          <legend className="text-xs font-bold tracking-wide text-[var(--cyan)]">
-            Show on cards
-          </legend>
-          <div className="mt-2 grid grid-cols-2 gap-1.5">
-            {Object.values(BonusMode).map((mode) => {
-              const selected = currentBonus === mode;
-              return (
-                <label
-                  key={mode}
-                  className={`flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-xs ${
-                    selected
-                      ? 'border-[var(--cyan)] bg-[var(--cyan)]/10 text-[var(--cyan)]'
-                      : 'border-[var(--border)] bg-[var(--panel2)] text-[var(--fg)]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="bonusMode"
-                    checked={selected}
-                    onChange={() => onBonusSelected(mode)}
-                    className="h-4 w-4 accent-[var(--cyan)]"
-                  />
-                  <span>{BONUS_MODE_LABELS[mode]}</span>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
-
-        <div className="mt-5">
-          <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-3 py-2.5 text-sm text-[var(--fg)]">
-            <input
-              type="checkbox"
-              checked={mineOnly}
-              onChange={onMineOnlyToggled}
-              className="h-4 w-4 accent-[var(--cyan)]"
-            />
-            <span>My accounts only</span>
-          </label>
-        </div>
-
-        <div className="mt-5 flex justify-end">
-          <button
-            type="button"
-            onClick={onDismiss}
-            className="vault-gradient-bg min-h-[44px] cursor-pointer rounded-xl px-5 py-2 text-sm font-bold text-[var(--ink)]"
-          >
-            Done
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export function ConfirmScanModal({
   isOpen,

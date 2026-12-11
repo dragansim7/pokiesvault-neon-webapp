@@ -2,11 +2,7 @@ import { useState } from 'react';
 import { AppDrawer } from './components/AppDrawer';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import {
-  AddDomainModal,
-  ConfirmScanModal,
-  SortFilterModal,
-} from './components/SharedComponents';
+import { AddDomainModal, ConfirmScanModal } from './components/SharedComponents';
 import { TopBar } from './components/TopBar';
 import { useVaultStore } from './hooks/useVaultStore';
 import { BonusFinderScreen } from './screens/BonusFinderScreen';
@@ -99,17 +95,6 @@ export default function App() {
         isOpen={store.isAddDomainOpen}
         onDismiss={() => store.setIsAddDomainOpen(false)}
         onAdd={store.addCustomDomain}
-      />
-
-      <SortFilterModal
-        isOpen={store.isSortFilterOpen}
-        currentSort={store.vaultState.sortMode}
-        currentBonus={store.vaultState.bonusMode}
-        mineOnly={store.vaultState.mineOnly}
-        onSortSelected={store.setSortMode}
-        onBonusSelected={store.setBonusMode}
-        onMineOnlyToggled={store.toggleMineOnly}
-        onDismiss={() => store.setIsSortFilterOpen(false)}
       />
 
       <ConfirmScanModal

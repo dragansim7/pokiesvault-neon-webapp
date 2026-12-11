@@ -6,4 +6,5 @@ node_modules/
 artifacts/
 attachments/mobidevtools*
 *-debug.log
+.cache/
 

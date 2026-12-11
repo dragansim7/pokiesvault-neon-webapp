@@ -38,6 +38,7 @@ import {
 } from '../utils/vaultLogic';
 import { formatRelativeAge } from '../utils/cacheUtils';
 import { formatBonusFailureShort, summarizeBonusFailures } from '../utils/bonusReliability';
+import { CollapsibleCard, OutgoingIpCard } from '../components/CollapsibleCard';
 import { ResponsibleGamblingFooter, SiteAvatar } from '../components/SharedComponents';
 import { SupervisorPanel } from '../components/SupervisorPanel';
 
@@ -99,6 +100,37 @@ export function BonusFinderScreen({ store, onBackToList }: BonusFinderScreenProp
   const hasActiveFilters =
     store.bonusQuery.trim() !== '' || isBonusFilterActive(store.bonusFilters);
 
+  const handleSelectFocusSlot = (val: string) => {
+    const next = val ? (val as BonusSlot) : null;
+    store.updateBonusFilters((prev) => ({
+      ...prev,
+      focusSlot: next,
+      slots: next ? [next] : [],
+    }));
+  };
+
+  const handleToggleCardSlot = (slot: BonusSlot) => {
+    store.updateBonusFilters((prev) => {
+      const next = prev.focusSlot === slot ? null : slot;
+      return {
+        ...prev,
+        focusSlot: next,
+        slots: next ? [next] : [],
+      };
+    });
+  };
+
+  const loadSummary = `${filteredDomains.length} domains · ${loadedCount} loaded${
+    store.isBonusLoading ? ` · ${store.bonusProgressDone}/${store.bonusProgressTotal}` : ''
+  }`;
+
+  const activeFocusLabel = store.bonusFilters.focusSlot
+    ? BONUS_SLOT_LABELS[store.bonusFilters.focusSlot]
+    : 'All slots';
+  const filterSummary = `${activeFocusLabel} · ${BONUS_SORT_LABELS[store.bonusFilters.sort]} · ${
+    BONUS_KIND_LABELS[store.bonusFilters.kind]
+  }`;
+
   return (
     <div className="mx-auto w-full max-w-5xl px-4 pb-8 pt-4">
       <button
@@ -118,366 +150,284 @@ export function BonusFinderScreen({ store, onBackToList }: BonusFinderScreenProp
         free, and birthday offers. No account login required.
       </p>
 
-      {/* Fetch Supervisor Collapsible Panel */}
-      <div className="mt-4">
+      {/* Networking Stack — all collapsed by default, placed above Load Bonuses */}
+      <div className="mt-4 flex flex-col gap-3">
+        <OutgoingIpCard
+          info={store.egressIpInfo}
+          transportMode={store.transportMode}
+          merchantCacheCount={store.merchantCacheCount}
+          disabled={store.isBonusLoading}
+          onChangeTransportMode={store.setTransportMode}
+          onRefresh={store.refreshEgressIp}
+          onClearCache={store.clearMerchantCache}
+          defaultOpen={false}
+        />
+
         <SupervisorPanel store={store} contextLabel="Bonuses" />
       </div>
 
-      {/* Control Panel */}
-      <section className="vault-surface mt-4 rounded-2xl p-4">
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted)]"
-            aria-hidden="true"
-          />
-          <label htmlFor="bonus-search" className="sr-only">
-            Search domains or promotion titles
-          </label>
-          <input
-            id="bonus-search"
-            type="text"
-            value={store.bonusQuery}
-            onChange={(e) => store.setBonusQuery(e.target.value)}
-            placeholder="Search domains or bonus titles"
-            className="vault-input w-full rounded-xl py-2.5 pl-10 pr-9 text-sm"
-          />
-          {store.bonusQuery && (
-            <button
-              type="button"
-              onClick={() => store.setBonusQuery('')}
-              aria-label="Clear bonus search"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer rounded-md p-1 text-[var(--muted)] hover:text-[var(--fg)]"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-
-        {/* 5 Slot Filter Chips with Counts */}
-        <div
-          role="group"
-          aria-label="Filter by bonus slot"
-          className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5"
+      {/* Load Bonuses Card (Collapsible, open by default — placed ABOVE Filter & Sort) */}
+      <div className="mt-4">
+        <CollapsibleCard
+          ariaLabel="Load public bonuses"
+          title="Load bonuses"
+          summary={loadSummary}
+          defaultOpen
+          bodyClassName="px-4 py-3.5"
         >
-          {PRIMARY_BONUS_SLOTS.map((slot) => {
-            const active = store.bonusFilters.slots.includes(slot);
-            const count = slotCounts[slot];
-            return (
-              <button
-                key={slot}
-                type="button"
-                aria-pressed={active}
-                onClick={() => store.toggleBonusSlotFilter(slot)}
-                className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-                  active
-                    ? 'border-[var(--cyan)] bg-[var(--cyan)]/20 text-[var(--cyan)]'
-                    : 'border-[var(--border)] bg-[var(--panel2)] text-[var(--fg)] hover:border-[var(--cyan)]/50'
-                }`}
-              >
-                <span className="truncate">{BONUS_SLOT_LABELS[slot]}</span>
-                <span
-                  className={`font-mono-code shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
-                    active
-                      ? 'bg-[var(--cyan)]/25 text-[var(--cyan)]'
-                      : 'bg-[var(--panel)] text-[var(--muted)]'
-                  }`}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Focus, Sort & Amount Type */}
-        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div>
-            <label htmlFor="bonus-focus" className="block text-xs font-semibold text-[var(--muted)]">
-              Focus slot
-            </label>
-            <select
-              id="bonus-focus"
-              value={store.bonusFilters.focusSlot ?? ''}
-              onChange={(e) => {
-                const val = e.target.value;
-                store.updateBonusFilters((prev) => ({
-                  ...prev,
-                  focusSlot: val ? (val as BonusSlot) : null,
-                }));
-              }}
-              className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <button
+              type="button"
+              disabled={store.isBonusLoading || pageSlice.length === 0}
+              onClick={() => store.loadBonuses(pageSlice)}
+              className="vault-gradient-bg min-h-[44px] cursor-pointer rounded-xl px-4 py-2.5 text-xs font-bold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <option value="">All slots</option>
-              {PRIMARY_BONUS_SLOTS.map((slot) => (
-                <option key={slot} value={slot}>
-                  {BONUS_SLOT_LABELS[slot]}
-                </option>
-              ))}
-            </select>
+              Load this page
+            </button>
+            <button
+              type="button"
+              disabled={store.isBonusLoading || pageSlice.length === 0}
+              onClick={() => store.loadBonuses(pageSlice, { force: true })}
+              className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Force refresh page
+            </button>
+            <button
+              type="button"
+              disabled={store.isBonusLoading || filteredDomains.length === 0}
+              onClick={() => store.loadBonuses(filteredDomains)}
+              className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Load all ({filteredDomains.length})
+            </button>
+            <button
+              type="button"
+              disabled={!store.isBonusLoading}
+              onClick={store.stopBonusLoad}
+              className={`min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
+                store.isBonusLoading ? 'text-[var(--dead)]' : 'text-[var(--muted)]'
+              }`}
+            >
+              Stop
+            </button>
           </div>
 
-          <div>
-            <label htmlFor="bonus-sort" className="block text-xs font-semibold text-[var(--muted)]">
-              Sort
-            </label>
-            <select
-              id="bonus-sort"
-              value={store.bonusFilters.sort}
-              onChange={(e) =>
-                store.updateBonusFilters((prev) => ({
-                  ...prev,
-                  sort: e.target.value as BonusSort,
-                }))
-              }
-              className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
-            >
-              {Object.values(BonusSort).map((s) => (
-                <option key={s} value={s}>
-                  {BONUS_SORT_LABELS[s]}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="bonus-kind" className="block text-xs font-semibold text-[var(--muted)]">
-              Amount type
-            </label>
-            <select
-              id="bonus-kind"
-              value={store.bonusFilters.kind}
-              onChange={(e) =>
-                store.updateBonusFilters((prev) => ({
-                  ...prev,
-                  kind: e.target.value as BonusKind,
-                }))
-              }
-              className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
-            >
-              {[BonusKind.ANY, BonusKind.FIXED, BonusKind.PERCENT, BonusKind.RANDOM].map((k) => (
-                <option key={k} value={k}>
-                  {BONUS_KIND_LABELS[k]}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* Numeric Range Filters */}
-        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-6">
-          <RangeInput
-            id="bonus-amount-min"
-            label="Amount from"
-            value={store.bonusFilters.amountMin}
-            onChange={(v) => store.updateBonusFilters((p) => ({ ...p, amountMin: v }))}
-          />
-          <RangeInput
-            id="bonus-amount-max"
-            label="Amount to"
-            value={store.bonusFilters.amountMax}
-            onChange={(v) => store.updateBonusFilters((p) => ({ ...p, amountMax: v }))}
-          />
-          <RangeInput
-            id="bonus-roll-min"
-            label="Turnover from"
-            value={store.bonusFilters.rollMin}
-            onChange={(v) => store.updateBonusFilters((p) => ({ ...p, rollMin: v }))}
-          />
-          <RangeInput
-            id="bonus-roll-max"
-            label="Turnover to"
-            value={store.bonusFilters.rollMax}
-            onChange={(v) => store.updateBonusFilters((p) => ({ ...p, rollMax: v }))}
-          />
-          <RangeInput
-            id="bonus-max-min"
-            label="Max cashout from"
-            value={store.bonusFilters.maxMin}
-            onChange={(v) => store.updateBonusFilters((p) => ({ ...p, maxMin: v }))}
-          />
-          <RangeInput
-            id="bonus-max-max"
-            label="Max cashout to"
-            value={store.bonusFilters.maxMax}
-            onChange={(v) => store.updateBonusFilters((p) => ({ ...p, maxMax: v }))}
-          />
-        </div>
-
-        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[11px] text-[var(--faint)]">
-            Amount is dollars for a fixed bonus and the percent number for a percent bonus. Tap a
-            card tile to toggle its slot filter.
+          <p role="status" aria-live="polite" className="mt-3 text-xs text-[var(--cyan)]">
+            {store.bonusStatusMessage} {filteredDomains.length} domains · {loadedCount} loaded
+            {store.isBonusLoading
+              ? ` · ${store.bonusProgressDone} / ${store.bonusProgressTotal}`
+              : ''}
           </p>
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={store.resetBonusFilters}
-              className="cursor-pointer text-[11px] font-semibold text-[var(--cyan)] hover:underline"
-            >
-              Reset filters
-            </button>
+
+          {store.isBonusLoading && store.bonusProgressTotal > 0 && (
+            <progress
+              value={progressPct}
+              max={100}
+              aria-label={`Bonus loading progress ${progressPct}%`}
+              className="vault-progress mt-2"
+            />
           )}
-        </div>
 
-        {/* Route Mode Switcher */}
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-3 py-2">
-          <span className="text-[11px] font-semibold text-[var(--muted)]">
-            {store.transportMode === 'direct'
-              ? 'Route: This device (Wi-Fi / mobile data IP directly)'
-              : 'Route: Server proxy (shared cloud IP)'}
-          </span>
-          <div role="group" aria-label="Bonus Finder network route" className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={store.isBonusLoading}
-              aria-pressed={store.transportMode === 'direct'}
-              onClick={() => store.setTransportMode('direct')}
-              className={`min-h-[32px] cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-50 ${
-                store.transportMode === 'direct'
-                  ? 'bg-[var(--cyan)]/20 text-[var(--cyan)] ring-1 ring-[var(--cyan)]/50'
-                  : 'text-[var(--muted)] hover:text-[var(--fg)]'
-              }`}
+          {(store.bonusPausedByCooldown || failureSummary.total > 0) && (
+            <div
+              role="region"
+              aria-label="Bonus load diagnostics"
+              className="mt-3 rounded-xl border border-[var(--slow)]/45 bg-[var(--panel2)] p-3"
             >
-              This device (Direct)
-            </button>
-            <button
-              type="button"
-              disabled={store.isBonusLoading}
-              aria-pressed={store.transportMode === 'server'}
-              onClick={() => store.setTransportMode('server')}
-              className={`min-h-[32px] cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-50 ${
-                store.transportMode === 'server'
-                  ? 'bg-[var(--violet)]/25 text-[var(--fg)] ring-1 ring-[var(--violet)]/50'
-                  : 'text-[var(--muted)] hover:text-[var(--fg)]'
-              }`}
-            >
-              Server proxy
-            </button>
-          </div>
-        </div>
-
-        {/* Action buttons */}
-        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <button
-            type="button"
-            disabled={store.isBonusLoading || pageSlice.length === 0}
-            onClick={() => store.loadBonuses(pageSlice)}
-            className="vault-gradient-bg min-h-[44px] cursor-pointer rounded-xl px-4 py-2.5 text-xs font-bold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Load this page
-          </button>
-          <button
-            type="button"
-            disabled={store.isBonusLoading || pageSlice.length === 0}
-            onClick={() => store.loadBonuses(pageSlice, { force: true })}
-            className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Force refresh page
-          </button>
-          <button
-            type="button"
-            disabled={store.isBonusLoading || filteredDomains.length === 0}
-            onClick={() => store.loadBonuses(filteredDomains)}
-            className="min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--cyan)]/50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Load all ({filteredDomains.length})
-          </button>
-          <button
-            type="button"
-            disabled={!store.isBonusLoading}
-            onClick={store.stopBonusLoad}
-            className={`min-h-[44px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel2)] px-4 py-2.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
-              store.isBonusLoading ? 'text-[var(--dead)]' : 'text-[var(--muted)]'
-            }`}
-          >
-            Stop
-          </button>
-        </div>
-
-        <p role="status" aria-live="polite" className="mt-3 text-xs text-[var(--cyan)]">
-          {store.bonusStatusMessage} {filteredDomains.length} domains · {loadedCount} loaded
-          {store.isBonusLoading
-            ? ` · ${store.bonusProgressDone} / ${store.bonusProgressTotal}`
-            : ''}
-        </p>
-
-        {store.isBonusLoading && store.bonusProgressTotal > 0 && (
-          <progress
-            value={progressPct}
-            max={100}
-            aria-label={`Bonus loading progress ${progressPct}%`}
-            className="vault-progress mt-2"
-          />
-        )}
-
-        {(store.bonusPausedByCooldown || failureSummary.total > 0) && (
-          <div
-            role="region"
-            aria-label="Bonus load diagnostics"
-            className="mt-3 rounded-xl border border-[var(--slow)]/45 bg-[var(--panel2)] p-3"
-          >
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="flex min-w-0 items-start gap-2">
-                <ShieldAlert
-                  className="mt-0.5 h-4 w-4 shrink-0 text-[var(--slow)]"
-                  aria-hidden="true"
-                />
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-[var(--slow)]">
-                    {store.bonusPausedByCooldown
-                      ? 'Auto-paused — upstream IP cooldown detected'
-                      : `${failureSummary.total} domain${failureSummary.total === 1 ? '' : 's'} failed to load`}
-                  </p>
-                  <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
-                    {[
-                      failureSummary.throttled > 0
-                        ? `Throttled / empty: ${failureSummary.throttled}`
-                        : null,
-                      failureSummary.dead > 0
-                        ? `Unreachable / timeout: ${failureSummary.dead}`
-                        : null,
-                      failureSummary.unsupported > 0
-                        ? `No bonus feed: ${failureSummary.unsupported}`
-                        : null,
-                      failureSummary.other > 0 ? `Other: ${failureSummary.other}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                  {(store.bonusPausedByCooldown || failureSummary.throttled > 0) && (
-                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
-                      {store.transportMode === 'direct'
-                        ? 'Requests are sent straight from your device’s Wi-Fi or mobile data IP. Wait a few minutes or load one page at a time before retrying.'
-                        : 'Server proxy uses a shared cloud IP. Switch to “This device (Direct)” above to use your own Wi-Fi or mobile data IP instead.'}
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 items-start gap-2">
+                  <ShieldAlert
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--slow)]"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[var(--slow)]">
+                      {store.bonusPausedByCooldown
+                        ? 'Auto-paused — upstream IP cooldown detected'
+                        : `${failureSummary.total} domain${failureSummary.total === 1 ? '' : 's'} failed to load`}
                     </p>
-                  )}
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
+                      {[
+                        failureSummary.throttled > 0
+                          ? `Throttled / empty: ${failureSummary.throttled}`
+                          : null,
+                        failureSummary.dead > 0
+                          ? `Unreachable / timeout: ${failureSummary.dead}`
+                          : null,
+                        failureSummary.unsupported > 0
+                          ? `No bonus feed: ${failureSummary.unsupported}`
+                          : null,
+                        failureSummary.other > 0 ? `Other: ${failureSummary.other}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                    {(store.bonusPausedByCooldown || failureSummary.throttled > 0) && (
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
+                        {store.transportMode === 'direct'
+                          ? 'Requests are sent straight from your device’s Wi-Fi or mobile data IP. Wait a few minutes or load one page at a time before retrying.'
+                          : 'Server proxy uses a shared cloud IP. Open Outgoing Network & Route above to switch to “This device (Direct)”.'}
+                      </p>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              <div className="flex shrink-0 items-center gap-2">
-                {failedDomainList.length > 0 && (
+                <div className="flex shrink-0 items-center gap-2">
+                  {failedDomainList.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={store.isBonusLoading}
+                      onClick={() => store.loadBonuses(failedDomainList, { force: true })}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--cyan)]/45 bg-[var(--cyan)]/10 px-3 py-1.5 text-xs font-bold text-[var(--cyan)] hover:bg-[var(--cyan)]/20 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Retry failed ({failedDomainList.length})</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={store.isBonusLoading}
-                    onClick={() => store.loadBonuses(failedDomainList, { force: true })}
-                    className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--cyan)]/45 bg-[var(--cyan)]/10 px-3 py-1.5 text-xs font-bold text-[var(--cyan)] hover:bg-[var(--cyan)]/20 disabled:cursor-not-allowed disabled:opacity-45"
+                    onClick={store.clearBonusFailures}
+                    className="min-h-[36px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-xs font-semibold text-[var(--muted)] hover:text-[var(--fg)]"
                   >
-                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Retry failed ({failedDomainList.length})</span>
+                    Dismiss
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={store.clearBonusFailures}
-                  className="min-h-[36px] cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-xs font-semibold text-[var(--muted)] hover:text-[var(--fg)]"
-                >
-                  Dismiss
-                </button>
+                </div>
               </div>
             </div>
+          )}
+        </CollapsibleCard>
+      </div>
+
+      {/* Filter & Sort Card (Collapsible, open by default — streamlined without 5 boxes or 6 range inputs) */}
+      <div className="mt-4">
+        <CollapsibleCard
+          ariaLabel="Filter and sort bonuses"
+          title="Filter & sort bonuses"
+          summary={filterSummary}
+          defaultOpen
+          bodyClassName="px-4 py-3.5"
+        >
+          <div className="relative">
+            <Search
+              className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted)]"
+              aria-hidden="true"
+            />
+            <label htmlFor="bonus-search" className="sr-only">
+              Search domains or promotion titles
+            </label>
+            <input
+              id="bonus-search"
+              type="text"
+              value={store.bonusQuery}
+              onChange={(e) => store.setBonusQuery(e.target.value)}
+              placeholder="Search domains or bonus titles"
+              className="vault-input w-full rounded-xl py-2.5 pl-10 pr-9 text-sm"
+            />
+            {store.bonusQuery && (
+              <button
+                type="button"
+                onClick={() => store.setBonusQuery('')}
+                aria-label="Clear bonus search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer rounded-md p-1 text-[var(--muted)] hover:text-[var(--fg)]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
           </div>
-        )}
-      </section>
+
+          {/* Focus (with live counts), Sort & Amount Type */}
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label
+                htmlFor="bonus-focus"
+                className="block text-xs font-semibold text-[var(--muted)]"
+              >
+                Focus slot
+              </label>
+              <select
+                id="bonus-focus"
+                value={store.bonusFilters.focusSlot ?? ''}
+                onChange={(e) => handleSelectFocusSlot(e.target.value)}
+                className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+              >
+                <option value="">All slots ({allDomains.length})</option>
+                {PRIMARY_BONUS_SLOTS.map((slot) => (
+                  <option key={slot} value={slot}>
+                    {BONUS_SLOT_LABELS[slot]} ({slotCounts[slot]})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="bonus-sort"
+                className="block text-xs font-semibold text-[var(--muted)]"
+              >
+                Sort
+              </label>
+              <select
+                id="bonus-sort"
+                value={store.bonusFilters.sort}
+                onChange={(e) =>
+                  store.updateBonusFilters((prev) => ({
+                    ...prev,
+                    sort: e.target.value as BonusSort,
+                  }))
+                }
+                className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+              >
+                {Object.values(BonusSort).map((s) => (
+                  <option key={s} value={s}>
+                    {BONUS_SORT_LABELS[s]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="bonus-kind"
+                className="block text-xs font-semibold text-[var(--muted)]"
+              >
+                Amount type
+              </label>
+              <select
+                id="bonus-kind"
+                value={store.bonusFilters.kind}
+                onChange={(e) =>
+                  store.updateBonusFilters((prev) => ({
+                    ...prev,
+                    kind: e.target.value as BonusKind,
+                  }))
+                }
+                className="vault-input mt-1 w-full rounded-xl px-3 py-2 text-xs"
+              >
+                {[BonusKind.ANY, BonusKind.FIXED, BonusKind.PERCENT, BonusKind.RANDOM].map((k) => (
+                  <option key={k} value={k}>
+                    {BONUS_KIND_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] text-[var(--faint)]">
+              Pick a focus slot or tap any card tile to filter and rank by that bonus type.
+            </p>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={store.resetBonusFilters}
+                className="cursor-pointer text-[11px] font-semibold text-[var(--cyan)] hover:underline"
+              >
+                Reset filters
+              </button>
+            )}
+          </div>
+        </CollapsibleCard>
+      </div>
 
       {/* Cards */}
       <div className="mt-4 flex flex-col gap-3">
@@ -512,7 +462,7 @@ export function BonusFinderScreen({ store, onBackToList }: BonusFinderScreenProp
               failure={store.bonusFailures[domain]}
               filters={store.bonusFilters}
               query={store.bonusQuery}
-              onToggleSlot={store.toggleBonusSlotFilter}
+              onToggleSlot={handleToggleCardSlot}
             />
           ))
         )}
@@ -547,34 +497,6 @@ export function BonusFinderScreen({ store, onBackToList }: BonusFinderScreenProp
       )}
 
       <ResponsibleGamblingFooter savedCount={store.vaultState.mine.length} />
-    </div>
-  );
-}
-
-function RangeInput({
-  id,
-  label,
-  value,
-  onChange,
-}: {
-  id: string;
-  label: string;
-  value: string;
-  onChange: (val: string) => void;
-}) {
-  return (
-    <div>
-      <label htmlFor={id} className="block truncate text-[11px] font-medium text-[var(--muted)]">
-        {label}
-      </label>
-      <input
-        id={id}
-        type="number"
-        inputMode="decimal"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="vault-input mt-1 w-full rounded-xl px-2.5 py-2 text-xs"
-      />
     </div>
   );
 }
@@ -787,9 +709,9 @@ function DomainBonusCard({
             <button
               key={slot}
               type="button"
-              aria-pressed={isSelected}
+              aria-pressed={isFocused || isSelected}
               onClick={() => onToggleSlot(slot)}
-              title={`${BONUS_SLOT_LABELS[slot]} — tap to toggle filter`}
+              title={`${BONUS_SLOT_LABELS[slot]} — tap to toggle focus filter`}
               className={`flex min-w-0 cursor-pointer flex-col items-center justify-start rounded-xl border px-1.5 py-2 text-center transition-colors ${
                 isFocused
                   ? 'border-[var(--cyan)] bg-[var(--cyan)]/15 ring-1 ring-[var(--cyan)]/40'
